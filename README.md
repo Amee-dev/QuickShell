@@ -6,9 +6,15 @@ QuickShell is a keyboard launcher for Windows written in Rust. Type `notepad` to
 
 ## Getting started
 
-Save `QuickShell.exe` in a writable folder and run it. No installation is required. To upgrade from v0.2.0, press **Ctrl + Q** to quit, then replace the executable in the same folder. Your layout and recent apps carry over.
+Save `QuickShell.exe` in a writable folder and run it. No installation is required. Press **F1** for the built-in guide. Use the left and right arrow keys to switch topics and **Esc** to return to the launcher.
 
 QuickShell searches local fixed drives by default. Apps and folder shortcuts are available first. File results appear as indexing progresses.
+
+### Upgrading from v0.3.0
+
+Press **Ctrl + Q** to quit QuickShell, then replace `QuickShell.exe` in the same folder. On first use, QuickShell moves your settings, layout and recent apps into `Data` beside the executable. Existing files in `Data` take precedence. If you move QuickShell later, keep that folder with it.
+
+**Command prefixes now work in every layout.** To search for a file whose name begins with `cmd`, `ps` or `powershell` followed by a space, quote the full name, for example `"cmd notes.txt"`. You can also disable commands in **Settings → Commands**.
 
 ## Search
 
@@ -32,9 +38,12 @@ Press **F3** to see file details and preview up to 12 KiB of supported text or s
 | Ctrl + Alt + Space | Show QuickShell while it is running (default) |
 | ↑ / ↓ and Enter | Select and open a result |
 | Tab | Cycle through All, Apps, Files and Folders |
+| Page Up / Page Down | Move through results one page at a time |
+| Ctrl + Shift + P | Copy the selected path |
 | Ctrl + Enter | Show the result in Explorer |
 | Ctrl + O | Search one folder or restore the default locations |
 | Ctrl + , | Open Settings |
+| F1 | Open or close Help |
 | F3 | Preview the selected file |
 | F5 | Refresh the index after files change |
 | F8 | Switch layouts |
@@ -45,17 +54,19 @@ Press **F3** to see file details and preview up to 12 KiB of supported text or s
 
 Press **Ctrl + ,** to open Settings. Select **Save** to apply changes.
 
-- **Search** lets you choose drives, exclude folders, control live updates and caching, and use local launch counts to rank equally relevant apps.
+- **Search** lets you choose drives, exclude folders, control live updates and caching, and use local launch counts to rank equally relevant apps. Turn off **Hide QuickShell after opening a result** to keep the launcher open.
 - **Appearance** lets you switch between Classic, Legacy and Dev, choose an accent color and scale the interface from 90% to 125%.
-- **Shortcuts** lets you change the global shortcut and manage Dev command history.
+- **Shortcuts** lets you change the global shortcut.
+- **Commands** lets you disable CMD and PowerShell and manage command history.
+- **Help** lists common shortcuts and links to the built-in guide.
 
-## Layouts and Dev commands
+## Layouts and commands
 
-Press **F8** to switch layouts. Legacy shows recent apps in a grid. Classic uses a compact list. Dev adds a command prompt and numbered results.
+Press **F8** to switch layouts. Legacy shows recent apps in a grid. Classic uses a compact list. Dev uses a terminal-style prompt and numbered results.
 
-In Dev, type `cmd echo hello` or `ps Get-Date` and press Enter. Each command runs in a separate process with your Windows permissions. Review commands before running them. Press **Esc** to stop a running command.
+In any layout, type `cmd echo hello` or `ps Get-Date` and press **Enter** or select **Run**. Output appears in the launcher. Each command runs in a separate process with your Windows permissions. Review the full command before running it. Press **Esc** to stop it. Hiding QuickShell leaves the command running.
 
-To recall a command, type `cmd` or `ps` followed by a space, then use the arrow keys. QuickShell keeps up to 30 commands in memory until you quit. Arguments may contain sensitive information. You can clear or disable history in **Settings → Shortcuts**.
+To recall a command, type `cmd` or `ps` followed by a space, then use the up and down arrow keys. History is shared across shells, so check the prefix before pressing **Enter**. QuickShell keeps up to 30 commands in memory until you quit. Arguments may contain sensitive information. Manage history in **Settings → Commands**.
 
 Dev also supports `hex 255`, `dec FF`, `uuid` and `unix now`. The calculator works in all three layouts.
 
@@ -69,12 +80,14 @@ QuickShell saves the default index locally and reuses it only when it is less th
 
 | Location | Contents |
 | --- | --- |
-| `quickshell-settings.txt` | Search, appearance and shortcut preferences |
-| `quickshell-theme.txt` | Selected layout |
-| `quickshell-apps.txt` | Recent app paths and launch counts |
+| `Data/quickshell-settings.txt` | Search, appearance, shortcut and command preferences |
+| `Data/quickshell-theme.txt` | Selected layout |
+| `Data/quickshell-apps.txt` | Recent app paths and launch counts |
 | `%LOCALAPPDATA%\QuickShell\files-v1.bin` | File names, paths, sizes and directory timestamps |
 
-The three text files are stored beside the executable. QuickShell does not save search terms. The index contains no file contents or command history. To remove it, disable caching in **Settings → Search** and select **Save**.
+Right-click a recent app and select **Forget this app** to remove its history and launch count. **Clear all** resets the entire list and all launch counts.
+
+QuickShell does not save search terms. The index contains no file contents or command history. To remove it, disable caching in **Settings → Search** and select **Save**.
 
 ## Build on Windows
 
