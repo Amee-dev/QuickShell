@@ -12,7 +12,7 @@ pub struct History {
 }
 
 fn location() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("quickshell-apps.txt"))
+    crate::data::path("quickshell-apps.txt")
 }
 
 impl History {
@@ -77,6 +77,11 @@ impl History {
         Results::recent(items)
     }
 
+    pub fn forget(&mut self, item: &Item) {
+        self.paths.retain(|path| *path != item.path);
+        self.ranks.retain(|(path, _)| *path != item.path);
+    }
+
     pub fn clear(&mut self) {
         self.paths.clear();
         self.ranks.clear();
@@ -131,6 +136,10 @@ mod tests {
         assert_eq!(*recent.items[0], a);
         assert_eq!(*recent.items[1], b);
         assert_eq!(loaded.recent(&ix, Some(Kind::File)).total, 0);
+        loaded.forget(&a);
+        let remaining = History::decode(&loaded.encode());
+        assert_eq!(remaining.paths, vec![b.path.clone()]);
+        assert_eq!(remaining.ranks, vec![(b.path.clone(), 1)]);
         loaded.clear();
         assert!(loaded.encode().is_empty());
     }

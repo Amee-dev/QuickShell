@@ -1,4 +1,4 @@
-//! One command at a time. Only Dev's explicit Enter handler starts a process.
+//! One command at a time. Only an explicit Run or Enter action starts a process.
 use crate::engine::Wake;
 use std::{
     io::{self, Read},

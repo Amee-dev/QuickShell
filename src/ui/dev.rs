@@ -56,7 +56,7 @@ impl Launcher {
                 p.text(
                     mode.center(),
                     Align2::CENTER_CENTER,
-                    self.dev_command()
+                    self.shell_command()
                         .map_or("SEARCH", |(shell, _)| shell.label()),
                     mono(13.),
                     BLACK,
@@ -88,7 +88,7 @@ impl Launcher {
                     Align2::RIGHT_CENTER,
                     if self.console.running() {
                         "Esc stop   Copy output with the button above"
-                    } else if self.dev_command().is_some() {
+                    } else if self.shell_command().is_some() {
                         "Enter run   Esc clear   Ctrl+O location"
                     } else {
                         "Tab filter   Enter open   Ctrl+Enter reveal   F8 theme"
@@ -107,7 +107,7 @@ impl Launcher {
                 ui.visuals_mut().text_cursor.stroke = Stroke::new(2_f32, self.accent());
                 ui.visuals_mut().selection.bg_fill = ACTIVE;
                 self.prompt(ui);
-                if self.dev_command().is_some() {
+                if self.shell_command().is_some() {
                     self.command_output(ui);
                 } else if self.answer.is_some() {
                     self.answer_row(ui);
@@ -127,7 +127,7 @@ impl Launcher {
             .as_ref()
             .map(|s| s.display().to_string())
             .unwrap_or_else(|| {
-                if self.dev_command().is_some() {
+                if self.shell_command().is_some() {
                     "~".into()
                 } else {
                     self.engine.drives.clone()
@@ -152,7 +152,7 @@ impl Launcher {
         if !self.console.running() && scope.clicked() {
             self.location();
         }
-        if let Some((shell, _)) = self.dev_command() {
+        if let Some((shell, _)) = self.shell_command() {
             p.text(
                 bar.right_center() + vec2(-4., 4.),
                 Align2::RIGHT_CENTER,
@@ -195,108 +195,6 @@ impl Launcher {
         );
         field.min.x += 22.;
         self.field(ui, field);
-    }
-
-    fn command_output(&mut self, ui: &mut Ui) {
-        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
-        let running = self.console.running();
-        let idle = self.console.status.is_empty();
-        let status = if running && self.message.is_some() {
-            self.message.unwrap_or_default()
-        } else if idle {
-            "Enter to run   ↑ ↓ history"
-        } else {
-            &self.console.status
-        };
-        let color = if running || idle {
-            GOLD
-        } else if status == "Exit 0" {
-            self.accent()
-        } else {
-            Color32::LIGHT_RED
-        };
-        let mut message = format!("# {status}");
-        if self.console.truncated {
-            message.push_str(" · first 256 KiB shown");
-        }
-        let mut clip = head;
-        clip.max.x -= 170.;
-        ui.painter().with_clip_rect(clip).text(
-            head.left_center() + vec2(2., 0.),
-            Align2::LEFT_CENTER,
-            message,
-            mono(13.),
-            color,
-        );
-        let action = |id: &str, offset: f32, text: &str, color: Color32| {
-            let rect =
-                Rect::from_center_size(head.right_center() - vec2(offset, 0.), vec2(74., 26.));
-            let r = ui
-                .interact(rect, Id::new(id), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand);
-            ui.painter()
-                .rect_filled(rect, 2, if r.hovered() { ACTIVE } else { BAR });
-            ui.painter()
-                .text(rect.center(), Align2::CENTER_CENTER, text, mono(13.), color);
-            r.clicked()
-        };
-        if !self.console.text.is_empty() && action("copy-result", 122., "Copy", CYAN) {
-            ui.ctx().copy_text(self.console.text.clone());
-        }
-        if action(
-            "run-stop",
-            39.,
-            if running {
-                "Stop"
-            } else if idle {
-                "Run"
-            } else {
-                "Re-run"
-            },
-            if running {
-                Color32::LIGHT_RED
-            } else {
-                self.accent()
-            },
-        ) {
-            if running {
-                self.console.stop();
-            } else {
-                self.run_command();
-            }
-        }
-        if idle {
-            ui.label(
-                RichText::new("Runs locally with your Windows permissions. No interactive input.")
-                    .font(mono(13.))
-                    .color(MUTED),
-            );
-        } else if self.console.text.is_empty() {
-            ui.label(
-                RichText::new(if running {
-                    "Waiting for output…"
-                } else {
-                    "No output."
-                })
-                .font(mono(13.))
-                .color(MUTED),
-            );
-        } else {
-            ScrollArea::both()
-                .id_salt("command-output")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new(&self.console.text)
-                                .font(mono(14.))
-                                .color(TEXT),
-                        )
-                        .extend()
-                        .selectable(true),
-                    );
-                });
-        }
     }
 
     fn output(&mut self, ui: &mut Ui) {
@@ -382,7 +280,7 @@ impl Launcher {
                     let row = row
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(item.path.display().to_string());
-                    extras::actions(&row, item.clone(), &mut self.action);
+                    extras::actions(&row, recent, item.clone(), &mut self.action);
                     if row.clicked() {
                         clicked = Some(i);
                     }

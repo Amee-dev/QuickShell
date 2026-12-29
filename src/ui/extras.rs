@@ -20,6 +20,7 @@ pub(super) struct Preferences {
 }
 pub(super) enum Action {
     Copy,
+    Forget,
     Reveal,
     Admin,
     Preview,
@@ -101,6 +102,7 @@ fn text_type(path: &Path) -> bool {
 }
 pub(super) fn actions(
     response: &Response,
+    recent: bool,
     item: Arc<Item>,
     dest: &mut Option<(Action, Arc<Item>)>,
 ) {
@@ -109,10 +111,14 @@ pub(super) fn actions(
         ui.set_min_width(164.);
         for (label, action) in [
             ("Preview     F3", Action::Preview),
-            ("Copy full path", Action::Copy),
+            ("Copy path    Ctrl+Shift+P", Action::Copy),
             ("Show in Explorer", Action::Reveal),
             ("Run as administrator", Action::Admin),
+            ("Forget this app", Action::Forget),
         ] {
+            if matches!(action, Action::Forget) && !recent {
+                continue;
+            }
             if matches!(action, Action::Admin)
                 && (item.kind != Kind::App
                     || !item
@@ -144,6 +150,13 @@ impl Launcher {
         if let Some((action, item)) = self.action.take() {
             match action {
                 Action::Copy => ctx.copy_text(item.path.display().to_string()),
+                Action::Forget => {
+                    self.history.forget(&item);
+                    self.search();
+                    if self.history.save().is_err() {
+                        self.message = Some("Could not save recent apps.");
+                    }
+                }
                 Action::Preview => self.preview = Some(Preview::new(item)),
                 Action::Reveal => self.launch(ctx, item, true, false),
                 Action::Admin => self.launch(ctx, item, false, true),
@@ -230,7 +243,7 @@ impl Launcher {
             }
             let Some(pref)=&mut self.prefs else{return;};
             ui.horizontal(|ui|{
-                for (i,t) in ["Search","Appearance","Shortcuts","About"].iter().enumerate(){
+                for (i,t) in ["Search","Appearance","Shortcuts","Commands","Help"].iter().enumerate(){
                     ui.selectable_value(&mut pref.tab,i,*t);
                 }
             });
@@ -241,7 +254,7 @@ impl Launcher {
                 ui.set_width(ui.available_width());
                 match pref.tab{
                     0=>{
-                        ui.horizontal(|ui|{
+                        ui.horizontal_wrapped(|ui|{
                             ui.label(RichText::new("Local drives").color(accent));
                             for &d in &pref.drives{
                                 let mut on=!s.ignored.contains(d);
@@ -253,6 +266,7 @@ impl Launcher {
                         ui.checkbox(&mut s.live,"Update results as local files change");
                         ui.checkbox(&mut s.cache,"Keep a filename index in Local AppData for faster reopening");
                         ui.checkbox(&mut s.learn,"Use local launch counts to rank matching apps");
+                        ui.checkbox(&mut s.hide_on_open,"Hide QuickShell after opening a result");
                         ui.horizontal(|ui|{
                             ui.label("Release index after hiding");
                             for (n,label) in [(0,"Immediately"),(30,"30 sec"),(120,"2 min"),(600,"10 min")] {ui.selectable_value(&mut s.idle,n,label);}
@@ -284,19 +298,34 @@ impl Launcher {
                     2=>{
                         ui.label(RichText::new("Show QuickShell").color(accent));
                         ui.horizontal(|ui|{for (i,k) in KEYS.iter().enumerate(){ui.selectable_value(&mut s.shortcut,i,*k);}});
-                        ui.checkbox(&mut s.recall,"Remember the last 30 Dev commands in memory until exit");
-                        if ui.button("Clear command history").clicked(){self.recall.clear();self.cursor=None;}
                         ui.separator();
-                        for line in ["Ctrl + ,    Settings       F8    Change theme       F5    Refresh", "Ctrl + O    Location       F3    Preview            Ctrl + Q    Quit","Ctrl + Enter    Reveal in Explorer       Right-click    Actions", "Dev    Up / Down after cmd or ps    Recall a command"] {ui.label(RichText::new(line).monospace().size(13.));}
+                        for (keys,action) in [
+                            ("Ctrl + ,","Settings"),("F1","Help"),("F3","Preview"),("F5","Refresh index"),
+                            ("F8","Switch theme"),("Ctrl + O","Choose or reset location"),
+                            ("Ctrl + Enter","Reveal in Explorer"),("Ctrl + Shift + P","Copy selected path"),("Ctrl + Q","Quit QuickShell")] {
+                            ui.horizontal(|ui|{
+                                ui.add_sized([136.,20.],Label::new(RichText::new(keys).monospace().color(accent)));
+                                ui.label(action);
+                            });
+                        }
+                    }
+                    3=>{
+                        ui.label(RichText::new("Local shells").strong().color(accent));
+                        ui.checkbox(&mut s.commands,"Enable CMD and PowerShell in every theme");
+                        ui.label("Use cmd or ps followed by a space. Enter runs the command with your Windows permissions. Disable to always search for these names.");
+                        ui.separator();
+                        ui.checkbox(&mut s.recall,"Keep up to 30 commands in memory until exit");
+                        ui.label("Arguments may contain sensitive information. Disabling commands or history clears recall on save.");
+                        if ui.add_enabled(!self.recall.is_empty(),Button::new(format!("Clear history now ({})",self.recall.len()))).clicked(){
+                            self.recall.clear();self.cursor=None;self.draft.clear();
+                        }
                     }
                     _=>{
                         ui.label(RichText::new(concat!("QuickShell   ",env!("CARGO_PKG_VERSION"))).size(19.).color(accent));
-                        ui.label("Rust  /  Windows GDI  /  local search");
-                        ui.label("Search examples");
-                        ui.monospace("drive:d ext:pdf      size:>1gb      *.rs      elden ring");
-                        ui.label("Local tools    Enter copies the result");
-                        ui.monospace("250*4+15     =2^8     Dev    hex 255    dec FF    uuid    unix now");
-                        ui.label("The file index contains paths and sizes. Turn off caching and save to remove it. Clear recent apps to reset learned rankings.");
+                        ui.label("Browse search examples, shell controls, shortcuts and privacy settings.");
+                        if ui.button("Open guide    F1").clicked(){self.help=Some(Default::default());ctx.request_repaint();}
+                        ui.separator();
+                        ui.label("Local filename cache");
                         if let Some(path)=windows::cache_path(){ui.label(RichText::new(path.display().to_string()).small().color(DIM));}
                     }
                 }
@@ -324,9 +353,13 @@ impl Launcher {
                 || s.cache != old.cache
                 || s.exclusions != old.exclusions
                 || s.ignored != old.ignored;
-            if !s.recall {
+            if !s.recall || !s.commands {
+                self.draft.clear();
                 self.recall.clear();
                 self.cursor = None;
+            }
+            if s.commands != old.commands {
+                self.console.clear();
             }
             ctx.set_zoom_factor(s.scale as f32 / 100.);
             self.engine.settings = prefs.draft;

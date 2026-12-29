@@ -78,6 +78,13 @@ pub struct Tray {
 }
 
 impl Tray {
+    #[cfg(test)]
+    pub fn detached() -> Self {
+        Self {
+            hwnd: null_mut(),
+            hotkey: false,
+        }
+    }
     /// Serialize the lookup and registration if a double-click races sign-in.
     pub fn start(background: bool) -> Option<Self> {
         unsafe {

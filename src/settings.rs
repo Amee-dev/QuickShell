@@ -5,6 +5,8 @@ pub struct Settings {
     pub cache: bool,
     pub learn: bool,
     pub recall: bool,
+    pub commands: bool,
+    pub hide_on_open: bool,
     pub accent: usize,
     pub scale: u32,
     pub idle: u32,
@@ -19,6 +21,8 @@ impl Default for Settings {
             cache: true,
             learn: true,
             recall: true,
+            commands: true,
+            hide_on_open: true,
             accent: 0,
             scale: 100,
             idle: 30,
@@ -30,7 +34,7 @@ impl Default for Settings {
 }
 impl Settings {
     fn path() -> io::Result<PathBuf> {
-        Ok(std::env::current_exe()?.with_file_name("quickshell-settings.txt"))
+        crate::data::path("quickshell-settings.txt")
     }
     pub fn load() -> Self {
         let text = Self::path()
@@ -48,6 +52,8 @@ impl Settings {
                 "live" => s.live = v != "false",
                 "cache" => s.cache = v != "false",
                 "learn" => s.learn = v != "false",
+                "hide_on_open" => s.hide_on_open = v != "false",
+                "commands" => s.commands = v != "false",
                 "recall" => s.recall = v != "false",
                 "scale" => s.scale = v.parse::<u32>().unwrap_or(100).clamp(90, 125),
                 "accent" => s.accent = v.parse::<usize>().unwrap_or(0).min(5),
@@ -66,7 +72,7 @@ impl Settings {
         }
         s
     }
-    pub fn save(&self) -> io::Result<()> {
+    fn encode(&self) -> String {
         let mut text = format!(
             "live={}\ncache={}\nlearn={}\nrecall={}\nscale={}\naccent={}\nidle={}\nignore={}\n",
             self.live,
@@ -78,10 +84,16 @@ impl Settings {
             self.idle,
             self.ignored
         );
+        text.push_str(&format!("hide_on_open={}\n", self.hide_on_open));
+        text.push_str(&format!("commands={}\n", self.commands));
         text.push_str(&format!("shortcut={}\n", self.shortcut));
         for p in &self.exclusions {
             text.push_str(&format!("exclude={}\n", p.display()));
         }
+        text
+    }
+    pub fn save(&self) -> io::Result<()> {
+        let text = self.encode();
         let path = Self::path()?;
         let tmp = path.with_extension("tmp");
         fs::write(&tmp, text)?;
@@ -98,4 +110,13 @@ fn preferences_are_bounded_and_accept_paths_with_spaces() {
     assert_eq!((s.shortcut, s.scale, s.idle, s.accent), (2, 125, 600, 5));
     assert_eq!(s.ignored, "D");
     assert_eq!(s.exclusions, vec![PathBuf::from(r"D:\My Games")]);
+}
+
+#[test]
+fn new_preferences_preserve_defaults_and_round_trip() {
+    let mut s = Settings::parse("scale=110");
+    assert!(s.hide_on_open && s.commands);
+    s.commands = false;
+    s.hide_on_open = false;
+    assert_eq!(Settings::parse(&s.encode()), s);
 }

@@ -86,7 +86,7 @@ impl Launcher {
                 .interact(rect, Id::new(("recent", i)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(&item.title);
-            extras::actions(&row, item.clone(), &mut self.action);
+            extras::actions(&row, true, item.clone(), &mut self.action);
             if row.clicked() {
                 clicked = Some(i);
             }
@@ -154,6 +154,16 @@ impl Launcher {
         if drag.drag_started() {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
         }
+        if self.shell_command().is_some() {
+            p.text(
+                origin + vec2(31., 91.),
+                Align2::CENTER_CENTER,
+                ">_",
+                dev::mono(20.),
+                self.accent(),
+            );
+            return;
+        }
         for (i, (_, label)) in TABS.iter().enumerate() {
             let center = origin + vec2(31., 88. + i as f32 * 45.);
             let rect = Rect::from_center_size(center, Vec2::splat(38.));
@@ -202,10 +212,18 @@ impl Launcher {
             self.reload();
         }
         let end = r.right_center();
-        for (offset, label, width, action) in [
-            (332., "Enter", 43., "Open"),
-            (207., "Ctrl + Enter", 80., "Reveal"),
-        ] {
+        let keys = if self.shell_command().is_some() {
+            [
+                (332., "Enter", 43., "Run"),
+                (207., "Esc", 43., "Stop / clear"),
+            ]
+        } else {
+            [
+                (332., "Enter", 43., "Open"),
+                (207., "Ctrl + Enter", 80., "Reveal"),
+            ]
+        };
+        for (offset, label, width, action) in keys {
             let key = Rect::from_center_size(end - vec2(offset, 0.), vec2(width, 21.));
             p.rect_filled(key, 5, LINE);
             p.text(
@@ -248,7 +266,7 @@ impl Launcher {
             heading(12.),
             self.accent(),
         );
-        if button.clicked() {
+        if !self.console.running() && button.clicked() {
             self.location();
         }
     }

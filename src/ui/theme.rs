@@ -29,7 +29,7 @@ impl Theme {
     }
 
     fn path() -> io::Result<PathBuf> {
-        Ok(std::env::current_exe()?.with_file_name("quickshell-theme.txt"))
+        crate::data::path("quickshell-theme.txt")
     }
 
     fn parse(value: &str) -> Self {
@@ -99,9 +99,6 @@ impl Launcher {
             self.message = Some("Stop the running command before switching themes.");
             return;
         }
-        if self.dev_command().is_some() {
-            self.console.clear();
-        }
 
         self.theme = theme;
         self.search();
@@ -153,6 +150,10 @@ impl Launcher {
                 ui.close();
             }
             ui.separator();
+            if ui.button("Help      F1").clicked() {
+                self.help = Some(Default::default());
+                ui.close();
+            }
             for theme in Theme::ALL {
                 let color = match theme {
                     Theme::Classic => MINT,
@@ -166,7 +167,7 @@ impl Launcher {
                 };
                 if ui
                     .add_sized(
-                        [132., 27.],
+                        [132., 23.],
                         Button::new(RichText::new(title).color(color))
                             .selected(self.theme == theme),
                     )

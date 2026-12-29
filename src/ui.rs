@@ -1,5 +1,7 @@
+mod console;
 mod dev;
 mod extras;
+mod help;
 mod legacy;
 mod theme;
 use crate::{
@@ -47,6 +49,7 @@ pub struct Launcher {
     pub theme: Theme,
     requested: Option<Theme>,
     prefs: Option<extras::Preferences>,
+    help: Option<help::Guide>,
     preview: Option<extras::Preview>,
     action: Option<(extras::Action, std::sync::Arc<crate::search::Item>)>,
     answer: Option<crate::tools::Answer>,
@@ -64,6 +67,7 @@ impl Launcher {
             .filter(|arg| arg != "--background")
             .and_then(|s| std::path::absolute(s).ok())
             .filter(|p| p.is_dir());
+        #[cfg(not(test))]
         engine.scan(scope.clone());
         Self {
             icons: None,
@@ -75,6 +79,7 @@ impl Launcher {
             theme,
             requested: None,
             prefs: None,
+            help: None,
             preview: None,
             action: None,
             answer: None,
@@ -138,19 +143,19 @@ impl Launcher {
         q
     }
 
-    fn dev_command(&self) -> Option<(Shell, &str)> {
-        if self.theme == Theme::Dev {
-            command::parse(&self.input)
-        } else {
-            None
-        }
+    fn shell_command(&self) -> Option<(Shell, &str)> {
+        self.engine
+            .settings
+            .commands
+            .then(|| command::parse(&self.input))
+            .flatten()
     }
 
     fn run_command(&mut self) {
         if self.console.running() {
             return;
         }
-        if let Some((shell, body)) = self.dev_command()
+        if let Some((shell, body)) = self.shell_command()
             && !body.trim().is_empty()
         {
             let body = body.to_owned();
@@ -167,7 +172,7 @@ impl Launcher {
 
     fn search(&mut self) {
         self.answer = crate::tools::Answer::parse(&self.input, self.theme == Theme::Dev);
-        let q = if self.dev_command().is_some() || self.answer.is_some() {
+        let q = if self.shell_command().is_some() || self.answer.is_some() {
             Query::parse("", None)
         } else {
             self.query()
@@ -218,7 +223,9 @@ impl Launcher {
                 if save_failed {
                     self.message = Some("Could not save recent apps.");
                 }
-                self.tray.hide(ctx, false);
+                if self.engine.settings.hide_on_open {
+                    self.tray.hide(ctx, false);
+                }
             }
         }
     }
@@ -350,7 +357,11 @@ impl Launcher {
                 dev::mono(18.),
                 dev::TEXT,
                 dev::MUTED,
-                "search, cmd ipconfig, or ps Get-Date",
+                if self.engine.settings.commands {
+                    "search, cmd ipconfig, or ps Get-Date"
+                } else {
+                    "search apps, files and folders"
+                },
             ),
         };
         let input = ui.put(
@@ -439,6 +450,10 @@ impl Launcher {
     }
 
     fn rows(&mut self, ui: &mut Ui) {
+        if self.shell_command().is_some() {
+            self.command_output(ui);
+            return;
+        }
         if self.answer.is_some() {
             self.answer_row(ui);
             return;
@@ -553,7 +568,7 @@ impl Launcher {
                     let response = response
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(item.path.display().to_string());
-                    extras::actions(&response, item.clone(), &mut self.action);
+                    extras::actions(&response, recent, item.clone(), &mut self.action);
                     let selected = i == self.selected;
                     if response.clicked() {
                         clicked = Some(i);
@@ -709,7 +724,7 @@ impl Launcher {
                         .unwrap_or(0);
                 }
                 self.hits = recent;
-            } else if self.dev_command().is_none() && self.answer.is_none() {
+            } else if self.shell_command().is_none() && self.answer.is_none() {
                 self.engine.submit(self.query());
             }
         }
@@ -725,6 +740,19 @@ impl Launcher {
             self.hits = results;
             self.busy = false;
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F1)) {
+            Popup::close_all(ctx);
+            self.pending_enter = None;
+            self.help = if self.help.is_some() {
+                None
+            } else {
+                Some(Default::default())
+            };
+        }
+        if self.help.is_some() {
+            self.guide(ctx);
+            return;
+        }
         if self.preview.is_none()
             && self.prefs.is_none()
             && !self.console.running()
@@ -735,6 +763,12 @@ impl Launcher {
         if self.prefs.is_some() || self.preview.is_some() {
             self.detail_panel(ctx);
             return;
+        }
+        if !popup
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::P))
+            && let Some(item) = self.hits.get(self.selected)
+        {
+            ctx.copy_text(item.path.display().to_string());
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3))
             && let Some(item) = self.hits.get(self.selected)
@@ -783,18 +817,33 @@ impl Launcher {
                 self.search();
             }
         }
-        if key(Key::Tab) && self.dev_command().is_none() {
+        if key(Key::Tab) && self.shell_command().is_none() {
             self.change_tab((self.tab + 1) % TABS.len());
         }
         let count = self.hits.len().max(1);
+        if !popup && count > 1 && self.shell_command().is_none() {
+            let step = match self.theme {
+                Theme::Dev => 9,
+                Theme::Legacy if self.input.is_empty() => 5,
+                _ => 6,
+            };
+            if key(Key::PageDown) {
+                self.selected = (self.selected + step).min(count - 1);
+                self.scroll = true;
+            }
+            if key(Key::PageUp) {
+                self.selected = self.selected.saturating_sub(step);
+                self.scroll = true;
+            }
+        }
         let grid = self.theme == Theme::Legacy && self.input.is_empty();
         let up = key(Key::ArrowUp);
         let down = key(Key::ArrowDown);
-        let history = self.theme == Theme::Dev
+        let history = self.engine.settings.commands
             && self.engine.settings.recall
             && !self.console.running()
             && !self.recall.is_empty()
-            && (self.dev_command().is_some()
+            && (self.shell_command().is_some()
                 || self.cursor.is_some()
                 || matches!(
                     self.input.to_lowercase().as_str(),
@@ -873,12 +922,12 @@ impl Launcher {
         if popup && !Popup::is_any_open(ctx) {
             ctx.request_repaint();
         }
-        if self.prefs.is_some() || self.preview.is_some() {
+        if self.help.is_some() || self.prefs.is_some() || self.preview.is_some() {
             ctx.request_repaint();
             return;
         }
         // Defer quick Enter until the current reply arrives. An edit or Esc cancels it.
-        if self.dev_command().is_some() {
+        if self.shell_command().is_some() {
             self.pending_enter = None;
             if intentional_enter && !reveal {
                 self.run_command();
@@ -899,8 +948,8 @@ impl Launcher {
             self.open(ctx, reveal);
         }
         let count = self.hits.len().max(usize::from(self.message.is_some()));
-        let size = if self.dev_command().is_some() && !self.console.status.is_empty() {
-            vec2(754., 458.)
+        let size = if self.shell_command().is_some() && !self.console.status.is_empty() {
+            vec2(self.theme.size(false, 1).x, 458.)
         } else {
             self.theme.size(self.input.trim().is_empty(), count)
         };
@@ -917,12 +966,34 @@ impl Launcher {
 
 impl Launcher {
     fn classic_panel(&mut self, ctx: &Context) {
-        TopBottomPanel::bottom("keys").frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18,0)))
-            .exact_height(39.).show(ctx, |ui| {
+        TopBottomPanel::bottom("keys")
+            .frame(
+                egui::Frame::new()
+                    .fill(PANEL)
+                    .inner_margin(Margin::symmetric(18, 0)),
+            )
+            .exact_height(39.)
+            .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("Tab   Filter      Enter   Open      Ctrl + Enter   Reveal      Esc   Clear").size(12.).color(DIM));
+                    ui.label(
+                        RichText::new(if self.shell_command().is_some() {
+                            "Enter   Run      Esc   Stop or clear      F1   Help"
+                        } else {
+                            "Tab   Filter    Enter   Open    Ctrl + Enter   Reveal    F1   Help"
+                        })
+                        .size(12.)
+                        .color(DIM),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(if self.tray.hotkey { extras::KEYS[self.engine.settings.shortcut] } else { "Hotkey unavailable" }).size(12.).color(self.accent()));
+                        ui.label(
+                            RichText::new(if self.tray.hotkey {
+                                extras::KEYS[self.engine.settings.shortcut]
+                            } else {
+                                "Hotkey unavailable"
+                            })
+                            .size(12.)
+                            .color(self.accent()),
+                        );
                     });
                 });
             });
@@ -935,8 +1006,56 @@ impl Launcher {
             .show(ctx, |ui| {
                 self.header(ui);
                 self.search_bar(ui);
-                self.tabs(ui);
+                if self.shell_command().is_none() {
+                    self.tabs(ui);
+                }
                 self.rows(ui);
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_shell_and_help_render_in_every_theme_without_executing() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut app = Launcher::new(Theme::Classic, crate::tray::Tray::detached());
+        app.engine.settings = Default::default();
+        let frame = |app: &mut Launcher| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(710., 472.))),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.update(ctx));
+            assert!(!output.shapes.is_empty());
+            assert!(!app.console.running());
+        };
+        for theme in [Theme::Classic, Theme::Legacy, Theme::Dev] {
+            app.theme = theme;
+            for (line, shell) in [
+                ("cmd echo ok", Shell::Cmd),
+                ("ps Get-Date", Shell::PowerShell),
+            ] {
+                app.input = line.into();
+                app.search();
+                assert_eq!(app.shell_command().unwrap().0, shell);
+                assert!(!app.busy);
+                frame(&mut app);
+                app.console.status = "Exit 0".into();
+                app.console.text = "sample output".into();
+                frame(&mut app);
+                app.console.clear();
+            }
+            app.help = Some(Default::default());
+            frame(&mut app);
+            app.help = None;
+        }
+        app.engine.settings.commands = false;
+        app.search();
+        assert!(app.shell_command().is_none() && app.busy);
+        assert!(app.recall.is_empty());
     }
 }

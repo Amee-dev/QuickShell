@@ -2,6 +2,7 @@
 
 mod catalog;
 mod command;
+mod data;
 mod engine;
 mod history;
 mod icons;
