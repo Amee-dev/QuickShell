@@ -57,6 +57,10 @@ pub fn default_roots() -> Vec<PathBuf> {
     roots
 }
 
+pub fn cache_path() -> Option<PathBuf> {
+    folder(&FOLDERID_LocalAppData).map(|p| p.join("QuickShell").join("files-v1.bin"))
+}
+
 pub fn windows_dir() -> Option<PathBuf> {
     folder(&FOLDERID_Windows)
 }
@@ -67,6 +71,13 @@ pub fn system_dir() -> std::io::Result<PathBuf> {
 
 pub fn profile_dir() -> std::io::Result<PathBuf> {
     folder(&FOLDERID_Profile).ok_or_else(|| std::io::Error::other("Profile directory unavailable"))
+}
+
+pub fn menu_roots() -> Vec<PathBuf> {
+    [FOLDERID_CommonPrograms, FOLDERID_Programs]
+        .iter()
+        .filter_map(folder)
+        .collect()
 }
 
 pub fn programs(cancel: &AtomicBool) -> Catalog {
@@ -85,11 +96,8 @@ pub fn programs(cancel: &AtomicBool) -> Catalog {
             }
         }
     }
-    let roots = [FOLDERID_CommonPrograms, FOLDERID_Programs]
-        .iter()
-        .filter_map(folder)
-        .collect();
-    catalog.scan(roots, true, cancel);
+    catalog.scan(menu_roots(), true, cancel);
+    catalog.visited.clear();
     catalog
 }
 
@@ -172,7 +180,14 @@ fn local_shortcuts_point_to_the_current_windows_profile() {
     }
 }
 
-pub fn activate(path: &Path, reveal: bool) -> Result<(), &'static str> {
+pub fn launch(path: &Path, reveal: bool, admin: bool) -> Result<(), &'static str> {
+    if admin
+        && !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+    {
+        return Err("Elevation requires an executable.");
+    }
     if !path.exists() {
         return Err("Item unavailable. Press F5 to refresh.");
     }
@@ -199,7 +214,7 @@ pub fn activate(path: &Path, reveal: bool) -> Result<(), &'static str> {
         } else {
             ShellExecuteW(
                 null_mut(),
-                w!("open"),
+                if admin { w!("runas") } else { w!("open") },
                 path.as_ptr(),
                 null(),
                 working_dir.as_ref().map_or(null(), |dir| dir.as_ptr()),

@@ -1,5 +1,5 @@
 //! Ask Explorer for icons only when rows become visible. Shell extensions may block.
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use std::{
     collections::HashMap,
     os::windows::ffi::OsStrExt,

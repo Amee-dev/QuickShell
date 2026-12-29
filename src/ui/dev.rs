@@ -32,7 +32,7 @@ impl Launcher {
                     Align2::LEFT_CENTER,
                     ">_",
                     mono(16.),
-                    GREEN,
+                    self.accent(),
                 );
                 p.text(
                     r.left_center() + vec2(37., 0.),
@@ -52,7 +52,7 @@ impl Launcher {
                 let r = ui.max_rect();
                 let p = ui.painter();
                 let mode = Rect::from_min_size(r.min, vec2(82., r.height()));
-                p.rect_filled(mode, 0, GREEN);
+                p.rect_filled(mode, 0, self.accent());
                 p.text(
                     mode.center(),
                     Align2::CENTER_CENTER,
@@ -74,7 +74,11 @@ impl Launcher {
                     Align2::LEFT_CENTER,
                     self.status(),
                     mono(12.),
-                    if refresh.hovered() { GREEN } else { TEXT },
+                    if refresh.hovered() {
+                        self.accent()
+                    } else {
+                        TEXT
+                    },
                 );
                 if refresh.clicked() {
                     self.reload();
@@ -100,11 +104,13 @@ impl Launcher {
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                ui.visuals_mut().text_cursor.stroke = Stroke::new(2_f32, GREEN);
+                ui.visuals_mut().text_cursor.stroke = Stroke::new(2_f32, self.accent());
                 ui.visuals_mut().selection.bg_fill = ACTIVE;
                 self.prompt(ui);
                 if self.dev_command().is_some() {
                     self.command_output(ui);
+                } else if self.answer.is_some() {
+                    self.answer_row(ui);
                 } else {
                     self.output(ui);
                 }
@@ -115,7 +121,7 @@ impl Launcher {
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
         let p = ui.painter();
         let c = bar.left_center() + vec2(2., 4.);
-        let user = p.text(c, Align2::LEFT_CENTER, "qs@local", mono(15.), GREEN);
+        let user = p.text(c, Align2::LEFT_CENTER, "qs@local", mono(15.), self.accent());
         let path = self
             .scope
             .as_ref()
@@ -185,7 +191,7 @@ impl Launcher {
             Align2::LEFT_CENTER,
             "$",
             mono(19.),
-            GREEN,
+            self.accent(),
         );
         field.min.x += 22.;
         self.field(ui, field);
@@ -198,14 +204,14 @@ impl Launcher {
         let status = if running && self.message.is_some() {
             self.message.unwrap_or_default()
         } else if idle {
-            "Press Enter to run one command"
+            "Enter to run   ↑ ↓ history"
         } else {
             &self.console.status
         };
         let color = if running || idle {
             GOLD
         } else if status == "Exit 0" {
-            GREEN
+            self.accent()
         } else {
             Color32::LIGHT_RED
         };
@@ -247,7 +253,11 @@ impl Launcher {
             } else {
                 "Re-run"
             },
-            if running { Color32::LIGHT_RED } else { GREEN },
+            if running {
+                Color32::LIGHT_RED
+            } else {
+                self.accent()
+            },
         ) {
             if running {
                 self.console.stop();
@@ -372,6 +382,7 @@ impl Launcher {
                     let row = row
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(item.path.display().to_string());
+                    extras::actions(&row, item.clone(), &mut self.action);
                     if row.clicked() {
                         clicked = Some(i);
                     }
@@ -391,7 +402,7 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                         if selected { ">" } else { " " },
                         mono(15.),
-                        GREEN,
+                        self.accent(),
                     );
                     p.text(
                         c + vec2(72., 0.),
@@ -424,7 +435,7 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                         &item.title,
                         mono(14.),
-                        if selected { GREEN } else { TEXT },
+                        if selected { self.accent() } else { TEXT },
                     );
                     let path = if item.kind == Kind::Folder {
                         item.path.as_path()

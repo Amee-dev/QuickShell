@@ -1,8 +1,10 @@
 use crate::{
+    search::cache,
     search::{Index, Query, Results},
+    settings::Settings,
+    watch::{Stop, Watch},
     windows,
 };
-use eframe::egui;
 use std::{
     path::PathBuf,
     sync::{
@@ -36,12 +38,15 @@ impl Wake {
     }
 }
 
+type Snapshot = Arc<Mutex<Option<(Index, bool, String)>>>;
 pub struct Engine {
     pub wake: Wake,
     pub index: Arc<Index>,
     pub scanning: bool,
-    scan_rx: Receiver<(Index, bool, String)>,
+    scan_rx: Snapshot,
     cancel: Arc<AtomicBool>,
+    stop: Option<Stop>,
+    pub settings: Settings,
     generation: Arc<AtomicU64>,
     pub drives: String,
     tx: Sender<Request>,
@@ -76,8 +81,10 @@ impl Engine {
             rx,
             index: Arc::default(),
             scanning: false,
-            scan_rx: mpsc::channel().1,
+            scan_rx: Default::default(),
             cancel: Arc::default(),
+            stop: None,
+            settings: Settings::default(),
             generation,
             drives: String::new(),
         }
@@ -85,23 +92,35 @@ impl Engine {
 
     pub fn release(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            stop.signal();
+        }
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.index = Arc::default();
-        self.scan_rx = mpsc::channel().1;
+        self.scan_rx = Default::default();
         self.scanning = false;
         self.rx.try_iter().for_each(drop);
     }
 
     pub fn scan(&mut self, custom: Option<PathBuf>) {
+        self.start(custom, false);
+    }
+    pub fn start(&mut self, custom: Option<PathBuf>, force: bool) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            stop.signal();
+        }
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
-        let (tx, rx) = mpsc::channel();
-        self.scan_rx = rx;
+        self.scan_rx = Default::default();
+        let slot = self.scan_rx.clone();
         self.scanning = true;
         self.index = Arc::default();
         let ctx = self.wake.clone();
         self.drives.clear();
+        let settings = self.settings.clone();
+        self.stop = if settings.live { Stop::new() } else { None };
+        let stop = self.stop.clone();
         thread::spawn(move || {
             let mut catalog = windows::programs(&cancel);
             let excluded = if custom.is_none() {
@@ -109,34 +128,90 @@ impl Engine {
             } else {
                 None
             };
-            let roots = custom
+            let default_scope = custom.is_none();
+            let mut roots = custom
                 .map(|p| vec![p])
                 .unwrap_or_else(windows::default_roots);
+            if default_scope {
+                roots.retain(|dir| {
+                    dir.to_string_lossy()
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !settings.ignored.contains(c.to_ascii_uppercase()))
+                });
+            }
+            catalog.exclusions = settings.exclusions;
+            let menu = windows::menu_roots();
+            let mut watch = stop.map(|stop| {
+                let mut monitored = roots.clone();
+                monitored.extend(menu.iter().cloned());
+                Watch::new(&monitored, stop)
+            });
+            let cache_path = if settings.cache && default_scope {
+                windows::cache_path()
+            } else {
+                None
+            };
             let drives = roots
                 .iter()
                 .filter(|p| p.parent().is_none())
                 .map(|p| p.display().to_string().trim_end_matches('\\').to_owned())
                 .collect::<Vec<_>>()
                 .join("  ");
-            let publish = |index: &Index| {
-                if tx.send((index.clone(), false, drives.clone())).is_ok() {
+            let publish = |index: &Index, done: bool| {
+                if !cancel.load(Ordering::Relaxed) {
+                    *slot.lock().unwrap() = Some((index.clone(), done, drives.clone()));
                     ctx.request_repaint();
                 }
             };
-            publish(&catalog.index);
-            catalog.walk(roots, false, &cancel, excluded.as_deref(), |ix| {
-                if ctx.attached() {
-                    publish(ix);
+            publish(&catalog.index, false);
+            let restored = !force
+                && cache_path
+                    .as_ref()
+                    .is_some_and(|p| cache::load(p, &roots, &mut catalog, &cancel).is_ok());
+            if restored {
+                publish(&catalog.index, false);
+                let dirty = catalog.outdated(&cancel);
+                catalog.refresh(dirty, &roots, &cancel, excluded.as_deref());
+            } else {
+                catalog.walk(roots.clone(), false, &cancel, excluded.as_deref(), |ix| {
+                    if ctx.attached() {
+                        publish(ix, false);
+                    }
+                });
+            }
+            publish(&catalog.index, true);
+            if !restored
+                && let Some(p) = &cache_path
+                && !cancel.load(Ordering::Relaxed)
+            {
+                let _ = cache::save(p, &roots, &catalog, &cancel);
+            }
+            while let Some(mut changes) = watch.as_mut().and_then(Watch::next) {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-            });
-            if tx.send((catalog.index, true, drives)).is_ok() {
-                ctx.request_repaint();
+                if changes.overflow {
+                    changes.paths.extend(catalog.outdated(&cancel));
+                }
+                let shortcuts = changes.overflow
+                    || changes
+                        .paths
+                        .iter()
+                        .any(|p| menu.iter().any(|m| p.starts_with(m)));
+                if shortcuts {
+                    catalog.index.replace_apps(windows::programs(&cancel).index);
+                }
+                if catalog.refresh(changes.paths, &roots, &cancel, excluded.as_deref()) || shortcuts
+                {
+                    publish(&catalog.index, true);
+                }
             }
         });
     }
 
     pub fn updated(&mut self) -> bool {
-        if let Some((index, done, drives)) = self.scan_rx.try_iter().last() {
+        if let Some((index, done, drives)) = self.scan_rx.lock().unwrap().take() {
             self.index = Arc::new(index);
             self.scanning = !done;
             self.drives = drives;
@@ -169,6 +244,9 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        if let Some(stop) = self.stop.take() {
+            stop.signal();
+        }
         self.generation.fetch_add(1, Ordering::Relaxed);
     }
 }
@@ -222,5 +300,51 @@ mod tests {
         assert!(old.upgrade().is_none());
         assert_eq!(engine.index.count, 0);
         assert!(!engine.updated());
+    }
+
+    #[test]
+    fn live_directory_changes_and_cancellation() {
+        use std::{
+            fs,
+            path::Path,
+            time::{Duration, Instant},
+        };
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("qs-watch-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut engine = Engine::new();
+        engine.scan(Some(folder.clone()));
+        let mut wait = |count: usize| {
+            let start = Instant::now();
+            loop {
+                engine.updated();
+                if !engine.scanning
+                    && engine.index.search(&Query::parse("*.qstest", None)).len() == count
+                {
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(12), "No live update");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait(0);
+        let a = folder.join("start.qstest");
+        fs::write(&a, "new").unwrap();
+        wait(1);
+        let b = folder.join("end.txt");
+        fs::rename(&a, &b).unwrap();
+        wait(0);
+        let child = folder.join("sub");
+        fs::create_dir(&child).unwrap();
+        let inner = child.join("nested.qstest");
+        fs::write(&inner, "new").unwrap();
+        wait(1);
+        fs::remove_file(inner).unwrap();
+        fs::remove_dir(child).unwrap();
+        wait(0);
+        engine.release();
+        fs::remove_file(b).unwrap();
+        fs::remove_dir(folder).unwrap();
     }
 }

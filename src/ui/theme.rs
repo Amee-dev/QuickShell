@@ -102,11 +102,9 @@ impl Launcher {
         if self.dev_command().is_some() {
             self.console.clear();
         }
-        let was_command = self.dev_command().is_some();
+
         self.theme = theme;
-        if was_command || self.dev_command().is_some() {
-            self.search();
-        }
+        self.search();
         self.scroll = true;
         self.pending_enter = None;
         if theme.save().is_err() {
@@ -122,11 +120,12 @@ impl Launcher {
             .on_hover_cursor(CursorIcon::PointingHand)
             .on_hover_text("Choose theme · F8 to cycle");
         let p = ui.painter();
-        let (accent, font, corner) = match self.theme {
+        let (_, font, corner) = match self.theme {
             Theme::Classic => (MINT, FontId::proportional(13.), 6),
             Theme::Legacy => (legacy::ACCENT, legacy::heading(13.), 8),
             Theme::Dev => (dev::GREEN, dev::mono(13.), 2),
         };
+        let accent = self.accent();
         p.rect_filled(
             rect,
             corner,
@@ -146,6 +145,14 @@ impl Launcher {
         );
         Popup::menu(&response).width(136.).show(|ui| {
             ui.spacing_mut().item_spacing.y = 3.;
+            if ui
+                .add_enabled(!self.console.running(), Button::new("Settings    Ctrl + ,"))
+                .clicked()
+            {
+                self.preferences();
+                ui.close();
+            }
+            ui.separator();
             for theme in Theme::ALL {
                 let color = match theme {
                     Theme::Classic => MINT,

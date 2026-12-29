@@ -1,4 +1,5 @@
 //! The search contract has no GUI, Windows, or filesystem dependencies.
+pub mod cache;
 use std::{
     collections::{BinaryHeap, HashMap},
     path::{Path, PathBuf},
@@ -25,15 +26,28 @@ const BLOCK_SIZE: usize = 32_768;
 #[derive(Default)]
 struct Block {
     names: String,
-    folders: Vec<(PathBuf, usize)>,
+    dir: PathBuf,
+    depth: usize,
     rows: Vec<Row>,
     executables: Vec<u16>,
 }
 struct Row {
-    end: u32,
+    end_kind: u32,
     mask: u32,
-    folder: u16,
-    kind: Kind,
+    size: u64,
+}
+impl Row {
+    // 32,768 leaf names of up to 255 Windows characters fit in 30 bits.
+    fn end(&self) -> usize {
+        (self.end_kind & 0x3fff_ffff) as usize
+    }
+    fn kind(&self) -> Kind {
+        match self.end_kind >> 30 {
+            0 => Kind::App,
+            1 => Kind::Folder,
+            _ => Kind::File,
+        }
+    }
 }
 
 // Absence of a required letter rules out a match. Collisions only cost a
@@ -55,39 +69,30 @@ impl Block {
     fn compact(&mut self) {
         self.names.shrink_to_fit();
         self.rows.shrink_to_fit();
-        self.folders.shrink_to_fit();
+        self.executables.shrink_to_fit();
     }
-    fn push(&mut self, parent: &Path, title: &str, kind: Kind) {
-        if self
-            .folders
-            .last()
-            .is_none_or(|(dir, _)| dir.as_os_str() != parent.as_os_str())
-        {
-            self.folders
-                .push((parent.to_owned(), parent.components().count()));
-        }
+    fn push(&mut self, title: &str, kind: Kind, size: u64) {
         if kind == Kind::App {
             self.executables.push(self.rows.len() as u16);
         }
         self.names.push_str(title);
         self.rows.push(Row {
-            end: self.names.len() as u32,
+            end_kind: self.names.len() as u32 | ((kind as u32) << 30),
             mask: letters(title),
-            folder: (self.folders.len() - 1) as u16,
-            kind,
+            size,
         });
     }
     fn name(&self, i: usize) -> &str {
-        let start = if i == 0 { 0 } else { self.rows[i - 1].end };
-        &self.names[start as usize..self.rows[i].end as usize]
+        let start = if i == 0 { 0 } else { self.rows[i - 1].end() };
+        &self.names[start..self.rows[i].end()]
     }
     fn item(&self, i: usize) -> Arc<Item> {
         let row = &self.rows[i];
         let title = self.name(i);
         Arc::new(Item {
             title: title.into(),
-            path: self.folders[row.folder as usize].0.join(title),
-            kind: row.kind,
+            path: self.dir.join(title),
+            kind: row.kind(),
         })
     }
 }
@@ -140,20 +145,44 @@ impl Index {
     }
 
     pub fn add_entry(&mut self, parent: &Path, title: &str, kind: Kind) {
+        self.add_sized(parent, title, kind, 0);
+    }
+
+    pub fn add_sized(&mut self, parent: &Path, title: &str, kind: Kind, size: u64) {
         if kind == Kind::Folder && self.places.contains_key(&parent.join(title)) {
             return;
         }
         if let Some(block) = self.blocks.last_mut().and_then(Arc::get_mut)
+            && block.dir.as_os_str() == parent.as_os_str()
             && block.rows.len() < BLOCK_SIZE
         {
-            block.push(parent, title, kind);
+            block.push(title, kind, size);
         } else {
             self.compact_tail();
-            let mut block = Block::default();
-            block.push(parent, title, kind);
+            let mut block = Block {
+                dir: parent.into(),
+                depth: parent.components().count(),
+                ..Default::default()
+            };
+            block.push(title, kind, size);
             self.blocks.push(Arc::new(block));
         }
         self.count += 1;
+    }
+
+    pub fn replace_apps(&mut self, other: Self) {
+        self.count = self.count - self.apps.len() + other.apps.len();
+        self.apps = other.apps;
+    }
+    pub fn remove_directories(&mut self, remove: impl Fn(&Path) -> bool) {
+        self.blocks.retain(|b| {
+            if remove(&b.dir) {
+                self.count -= b.rows.len();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     pub fn recent_app(&self, path: &Path) -> Option<Arc<Item>> {
@@ -165,8 +194,7 @@ impl Index {
         for block in &self.blocks {
             for &id in &block.executables {
                 let i = id as usize;
-                if block.name(i) == name && block.folders[block.rows[i].folder as usize].0 == parent
-                {
+                if block.name(i) == name && block.dir == parent {
                     return Some(block.item(i));
                 }
             }
@@ -231,10 +259,14 @@ impl Index {
             }
         }
         for (q, item) in special {
+            if !query.in_scope(&item.path) || query.ext.is_some() || query.size.is_some() {
+                continue;
+            }
             best.push(Ranked {
                 key: (
                     q,
                     item.kind != Kind::App,
+                    query.rank(&item.path),
                     item.title.len(),
                     item.path.components().count(),
                     &item.title,
@@ -256,6 +288,9 @@ impl Index {
         };
         let mut lower = String::new();
         for block in &self.blocks {
+            if !query.in_scope(&block.dir) {
+                continue;
+            }
             let mut ids = Vec::new();
             for (i, row) in block.rows.iter().enumerate() {
                 if i % 4096 == 0 && cancelled() {
@@ -265,12 +300,25 @@ impl Index {
                     continue;
                 }
                 if let Some(kind) = query.kind
-                    && kind != row.kind
-                    && !(kind == Kind::File && row.kind == Kind::App)
+                    && kind != row.kind()
+                    && !(kind == Kind::File && row.kind() == Kind::App)
+                {
+                    continue;
+                }
+                if let Some((op, bytes)) = query.size
+                    && (row.kind() == Kind::Folder || !compare(row.size, op, bytes))
                 {
                     continue;
                 }
                 let name = block.name(i);
+                if let Some(ext) = &query.ext
+                    && (row.kind() == Kind::Folder
+                        || !name
+                            .rsplit_once('.')
+                            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext)))
+                {
+                    continue;
+                }
                 if let Some(suffix) = suffix
                     && (suffix.is_empty() || name.is_ascii())
                 {
@@ -291,7 +339,7 @@ impl Index {
                 } else {
                     lower = name.to_lowercase();
                 }
-                let Some(q) = query.quality(&lower, row.kind == Kind::App) else {
+                let Some(q) = query.quality(&lower, row.kind() == Kind::App) else {
                     continue;
                 };
                 result.total += 1;
@@ -299,9 +347,21 @@ impl Index {
                     ids.push(i as u16);
                     continue;
                 }
-                let (dir, depth) = &block.folders[row.folder as usize];
+                let (dir, depth) = (&block.dir, block.depth);
                 let candidate = Ranked {
-                    key: (q, row.kind != Kind::App, name.len(), depth + 1, name, dir),
+                    key: (
+                        q,
+                        row.kind() != Kind::App,
+                        if row.kind() == Kind::App && !query.ranks.is_empty() {
+                            query.rank(&dir.join(name))
+                        } else {
+                            0
+                        },
+                        name.len(),
+                        depth + 1,
+                        name,
+                        dir,
+                    ),
                     source: Source::Entry(block, i),
                 };
                 if best.len() < 50 {
@@ -359,6 +419,22 @@ impl Results {
             self.total
         }
     }
+    pub fn position(&self, path: &Path) -> Option<usize> {
+        if let Some(i) = self.items.iter().position(|r| r.path == path) {
+            return Some(i);
+        }
+        let parent = path.parent()?;
+        let name = path.file_name()?.to_str()?;
+        self.groups
+            .iter()
+            .filter(|g| g.block.dir == parent)
+            .find_map(|g| {
+                g.ids
+                    .iter()
+                    .position(|&n| g.block.name(n as usize) == name)
+                    .map(|i| g.start + i)
+            })
+    }
     pub fn get(&self, i: usize) -> Option<Arc<Item>> {
         if i < self.items.len() {
             return Some(self.items[i].clone());
@@ -374,7 +450,7 @@ enum Source<'a> {
     Entry(&'a Block, usize),
 }
 struct Ranked<'a> {
-    key: (Quality, bool, usize, usize, &'a str, &'a Path),
+    key: (Quality, bool, i32, usize, usize, &'a str, &'a Path),
     source: Source<'a>,
 }
 impl PartialEq for Ranked<'_> {
@@ -410,11 +486,42 @@ pub struct Query {
     pub kind: Option<Kind>,
     compact: String,
     pattern: bool,
+    drive: Option<u8>,
+    ext: Option<String>,
+    size: Option<(char, u64)>,
+    pub ranks: Vec<(PathBuf, u32)>,
 }
 
 impl Query {
     pub fn parse(input: &str, filter: Option<Kind>) -> Self {
         let text = input.trim().trim_matches('"').trim().to_lowercase();
+        let mut drive = None;
+        let mut ext = None;
+        let mut size = None;
+        let mut words = Vec::new();
+        for word in text.split_whitespace() {
+            if let Some(d) = word.strip_prefix("drive:").map(|d| d.trim_end_matches(':'))
+                && d.len() == 1
+                && d.as_bytes()[0].is_ascii_alphabetic()
+            {
+                drive = Some(d.as_bytes()[0]);
+            } else if let Some(e) = word.strip_prefix("ext:").map(|e| e.trim_start_matches('.'))
+                && !e.is_empty()
+            {
+                ext = Some(e.to_owned());
+            } else if let Some(s) = word.strip_prefix("size:").and_then(parse_size) {
+                size = Some(s);
+            } else {
+                words.push(word);
+            }
+        }
+        let text = if drive.is_none() && ext.is_none() && size.is_none() {
+            text
+        } else if words.is_empty() {
+            "*".into()
+        } else {
+            words.join(" ")
+        };
         // An extension pattern in All targets files, even if a folder has the same suffix.
         let kind = filter.or_else(|| text.starts_with("*.").then_some(Kind::File));
         let pattern = text.contains(['*', '?']);
@@ -429,9 +536,25 @@ impl Query {
             kind,
             compact,
             pattern,
+            drive,
+            ext,
+            size,
+            ranks: Vec::new(),
         }
     }
 
+    fn rank(&self, path: &Path) -> i32 {
+        self.ranks
+            .iter()
+            .find(|(p, _)| p == path)
+            .map_or(0, |(_, n)| -((*n).min(1_000_000) as i32))
+    }
+    fn in_scope(&self, path: &Path) -> bool {
+        self.drive.is_none_or(|d| {
+            let bytes = path.as_os_str().as_encoded_bytes();
+            bytes.get(1) == Some(&b':') && bytes[0].eq_ignore_ascii_case(&d)
+        })
+    }
     fn quality(&self, name: &str, app: bool) -> Option<Quality> {
         let mut q = self.text.as_str();
         if self.pattern {
@@ -481,6 +604,33 @@ impl Query {
             .split(|c: char| !c.is_alphanumeric())
             .filter_map(|w| w.chars().next());
         (q.chars().count() > 1 && words.eq(q.chars())).then_some(Quality::Initials)
+    }
+}
+
+fn parse_size(s: &str) -> Option<(char, u64)> {
+    let (op, body) = match s.chars().next()? {
+        op @ ('>' | '<' | '=') => (op, &s[1..]),
+        _ => ('=', s),
+    };
+    let n = body
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(body.len());
+    let unit = match &body[n..] {
+        "" | "b" => 1.,
+        "kb" | "kib" => 1024.,
+        "mb" | "mib" => 1048576.,
+        "gb" | "gib" => 1073741824.,
+        "tb" | "tib" => 1099511627776.,
+        _ => return None,
+    };
+    let v = body[..n].parse::<f64>().ok()? * unit;
+    (v.is_finite() && v < u64::MAX as f64).then_some((op, v as u64))
+}
+fn compare(size: u64, op: char, bytes: u64) -> bool {
+    match op {
+        '>' => size > bytes,
+        '<' => size < bytes,
+        _ => size == bytes,
     }
 }
 
@@ -755,6 +905,10 @@ mod tests {
             assert_eq!(hits.get(i).unwrap().title, format!("{}.pdf", i - 1));
         }
         assert!(hits.get(hits.len()).is_none());
+        assert_eq!(
+            hits.position(&hits.get(BLOCK_SIZE + 5).unwrap().path),
+            Some(BLOCK_SIZE + 5)
+        );
     }
 
     #[test]
@@ -795,8 +949,8 @@ mod tests {
                 b.names.capacity()
                     + b.rows.capacity() * size_of::<Row>()
                     + b.executables.capacity() * 2
-                    + b.folders.capacity() * size_of::<(PathBuf, usize)>()
-                    + b.folders.iter().map(|(p, _)| p.capacity()).sum::<usize>()
+                    + b.dir.capacity()
+                    + size_of::<Block>()
             })
             .sum::<usize>();
         println!(
@@ -830,5 +984,26 @@ mod tests {
                 assert_eq!(hits.len(), ix.count);
             }
         }
+    }
+
+    #[test]
+    fn filters_compose_and_usage_never_overrides_relevance() {
+        let mut ix = Index::default();
+        for drive in [r"C:\", r"D:\"] {
+            ix.add_sized(Path::new(drive), "Movie.MP4", Kind::File, 6_000_000_000);
+            ix.add_sized(Path::new(drive), "mini.mp4", Kind::File, 32);
+            ix.add_entry(Path::new(drive), "test.exe", Kind::App);
+        }
+        let r = ix.search(&Query::parse("ext:.mp4 drive:d size:>4gb", None));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r.get(0).unwrap().path, Path::new(r"D:\Movie.MP4"));
+        assert_eq!(ix.search(&Query::parse("mini size:<1.5KB", None)).len(), 2);
+        let mut q = Query::parse("test", None);
+        q.ranks.push((r"D:\test.exe".into(), 10));
+        assert_eq!(ix.search(&q).items[0].path, Path::new(r"D:\test.exe"));
+        ix.add_entry(Path::new(r"C:\"), "tes.exe", Kind::App);
+        q.text = "tes".into();
+        q.compact = "tes".into();
+        assert_eq!(ix.search(&q).items[0].title, "tes.exe");
     }
 }

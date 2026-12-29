@@ -1,5 +1,5 @@
 use crate::search::{Index, Item, Kind};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,7 +12,8 @@ const HIDDEN_SYSTEM_OR_REPARSE: u32 = 0x2 | 0x4 | 0x400;
 pub struct Catalog {
     pub index: Index,
     apps: HashSet<String>,
-    visited: HashSet<PathBuf>,
+    pub visited: HashMap<PathBuf, u64>,
+    pub exclusions: Vec<PathBuf>,
 }
 
 impl Catalog {
@@ -45,13 +46,19 @@ impl Catalog {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if !self.visited.insert(folder.clone()) {
+            if self.visited.contains_key(&folder)
+                || self.exclusions.iter().any(|p| folder.starts_with(p))
+            {
                 continue;
             }
+            let stamp = fs::symlink_metadata(&folder)
+                .map(|m| m.last_write_time())
+                .unwrap_or(0);
             let Ok(entries) = fs::read_dir(&folder) else {
                 self.index.skipped += 1;
                 continue;
             };
+            self.visited.insert(folder.clone(), stamp);
             let base = pending.len();
             for entry in entries {
                 if cancel.load(Ordering::Relaxed) {
@@ -76,9 +83,10 @@ impl Catalog {
                 };
                 let kind = if meta.is_dir() {
                     let path = entry.path();
-                    if [".git", "node_modules", "target"]
-                        .iter()
-                        .any(|n| title.eq_ignore_ascii_case(n))
+                    if self.exclusions.contains(&path)
+                        || [".git", "node_modules", "target"]
+                            .iter()
+                            .any(|n| title.eq_ignore_ascii_case(n))
                         || excluded.is_some_and(|dir| {
                             path.as_os_str().eq_ignore_ascii_case(dir.as_os_str())
                         })
@@ -102,7 +110,7 @@ impl Catalog {
                         self.app(stem, entry.path());
                     }
                 } else {
-                    self.index.add_entry(&folder, title, kind);
+                    self.index.add_sized(&folder, title, kind, meta.len());
                     if self.index.count - count >= 4096
                         && last.elapsed() >= Duration::from_millis(300)
                     {
@@ -125,6 +133,67 @@ impl Catalog {
             }
         }
         self.index.compact_tail();
+    }
+
+    // A name change affects the directory listing and, if a directory went
+    // away, every indexed descendant. Leave unaffected immutable blocks shared.
+    pub fn refresh(
+        &mut self,
+        changed: HashSet<PathBuf>,
+        roots: &[PathBuf],
+        cancel: &AtomicBool,
+        excluded: Option<&Path>,
+    ) -> bool {
+        let mut dirty = HashSet::new();
+        for path in changed {
+            if self.visited.contains_key(&path) || roots.contains(&path) {
+                dirty.insert(path.clone());
+            }
+            if let Some(parent) = path.parent()
+                && self.visited.contains_key(parent)
+            {
+                dirty.insert(parent.to_owned());
+            }
+        }
+        if dirty.is_empty() {
+            return false;
+        }
+        let removed: HashSet<PathBuf> = dirty
+            .iter()
+            .filter(|p| {
+                fs::symlink_metadata(p).map_or(true, |m| {
+                    !m.is_dir()
+                        || (!roots.contains(p)
+                            && m.file_attributes() & HIDDEN_SYSTEM_OR_REPARSE != 0)
+                })
+            })
+            .cloned()
+            .collect();
+        let gone = |p: &Path| !removed.is_empty() && p.ancestors().any(|a| removed.contains(a));
+        self.index
+            .remove_directories(|dir| dirty.contains(dir) || gone(dir));
+        self.visited
+            .retain(|dir, _| !dirty.contains(dir) && !gone(dir));
+        let mut pending: Vec<_> = dirty.into_iter().filter(|dir| !gone(dir)).collect();
+        pending.sort();
+        self.walk(pending, false, cancel, excluded, |_| {});
+        true
+    }
+
+    pub fn outdated(&self, cancel: &AtomicBool) -> HashSet<PathBuf> {
+        let mut paths = HashSet::new();
+        for (dir, stamp) in &self.visited {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if *stamp == 0
+                || fs::symlink_metadata(dir)
+                    .map_or(true, |m| !m.is_dir() || m.last_write_time() != *stamp)
+            {
+                paths.insert(dir.clone());
+            }
+        }
+        paths
     }
 }
 

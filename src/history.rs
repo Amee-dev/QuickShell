@@ -8,6 +8,7 @@ const LIMIT: usize = 10;
 #[derive(Default)]
 pub struct History {
     paths: Vec<PathBuf>,
+    pub ranks: Vec<(PathBuf, u32)>,
 }
 
 fn location() -> io::Result<PathBuf> {
@@ -28,12 +29,35 @@ impl History {
                 paths.push(path);
             }
         }
-        Self { paths }
+        let mut ranks = Vec::new();
+        for line in contents
+            .lines()
+            .filter_map(|s| s.strip_prefix("count\t"))
+            .take(128)
+        {
+            if let Some((n, path)) = line.split_once('\t')
+                && let Ok(n) = n.parse::<u32>()
+                && PathBuf::from(path).is_absolute()
+            {
+                ranks.push((path.into(), n));
+            }
+        }
+        Self { paths, ranks }
     }
 
-    pub fn record(&mut self, item: &Item, reveal: bool) -> bool {
+    pub fn record(&mut self, item: &Item, reveal: bool, learn: bool) -> bool {
         if item.kind != Kind::App || reveal {
             return false;
+        }
+        if learn {
+            let n = self
+                .ranks
+                .iter()
+                .find(|(p, _)| *p == item.path)
+                .map_or(1, |(_, n)| n.saturating_add(1));
+            self.ranks.retain(|(p, _)| *p != item.path);
+            self.ranks.insert(0, (item.path.clone(), n));
+            self.ranks.truncate(128);
         }
         self.paths.retain(|p| *p != item.path);
         self.paths.insert(0, item.path.clone());
@@ -55,12 +79,18 @@ impl History {
 
     pub fn clear(&mut self) {
         self.paths.clear();
+        self.ranks.clear();
     }
 
     fn encode(&self) -> String {
         self.paths
             .iter()
-            .filter_map(|path| path.to_str())
+            .filter_map(|path| path.to_str().map(str::to_owned))
+            .chain(
+                self.ranks
+                    .iter()
+                    .map(|(path, n)| format!("count\t{n}\t{}", path.display())),
+            )
             .collect::<Vec<_>>()
             .join("\n")
     }
@@ -92,9 +122,10 @@ mod tests {
         ix.add(b.clone());
         assert_eq!(h.recent(&ix, None).total, 0);
         for app in [&a, &b, &a] {
-            assert!(h.record(app, false));
+            assert!(h.record(app, false, true));
         }
         let mut loaded = History::decode(&h.encode());
+        assert_eq!(loaded.ranks[0], (a.path.clone(), 2));
         let recent = loaded.recent(&ix, None);
         assert_eq!(recent.total, 2);
         assert_eq!(*recent.items[0], a);
@@ -107,9 +138,9 @@ mod tests {
     #[test]
     fn files_folders_reveals_and_unindexed_paths_never_become_launchers() {
         let mut h = History::default();
-        assert!(!h.record(&item("report.pdf", Kind::File), false));
-        assert!(!h.record(&item("docs", Kind::Folder), false));
-        assert!(!h.record(&item("Notepad", Kind::App), true));
+        assert!(!h.record(&item("report.pdf", Kind::File), false, true));
+        assert!(!h.record(&item("docs", Kind::Folder), false, true));
+        assert!(!h.record(&item("Notepad", Kind::App), true, true));
         assert!(h.encode().is_empty());
         let h = History::decode("app\topen calc\nC:\\unknown.exe\nC:\\Test Apps\\report.pdf");
         let mut ix = Index::default();
@@ -121,7 +152,7 @@ mod tests {
     fn app_history_is_bounded() {
         let mut h = History::default();
         for n in 0..20 {
-            h.record(&item(&n.to_string(), Kind::App), false);
+            h.record(&item(&n.to_string(), Kind::App), false, true);
         }
         assert_eq!(h.paths.len(), LIMIT);
         assert!(h.paths[0].ends_with("19"));

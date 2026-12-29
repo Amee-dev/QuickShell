@@ -1,7 +1,7 @@
 //! A hidden top-level window owns the tray and hotkey for the entire process.
 //! Windows pumps messages while hidden. Winit drives the visible renderer.
 use crate::startup;
-use eframe::egui::{Context, ViewportCommand};
+use egui::{Context, ViewportCommand};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
@@ -20,7 +20,7 @@ use windows_sys::{
 const TRAY: u32 = WM_APP + 531;
 const SHOW: u32 = WM_APP + 532;
 const IDLE: usize = 118;
-const CACHE_MS: u32 = 120_000;
+
 static SUSPENDING: AtomicBool = AtomicBool::new(false);
 const ID: usize = 41;
 const OPEN: usize = 1;
@@ -127,15 +127,7 @@ impl Tray {
             tray.hwnd = hwnd;
             SetPropW(hwnd, w!("QuickShell.Launcher.Window.v1"), hwnd);
             TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
-            tray.hotkey = RegisterHotKey(
-                hwnd,
-                ID as i32,
-                MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
-                VK_SPACE.into(),
-            ) != 0;
-            if tray.hotkey {
-                SetPropW(hwnd, w!("QuickShell.Hotkey"), hwnd);
-            }
+            tray.register(crate::settings::Settings::load().shortcut);
             install_icon(hwnd);
         }
         tray
@@ -146,7 +138,7 @@ impl Tray {
         if self.hwnd.is_null() {
             return true;
         }
-        wait_hidden(self.hwnd, false);
+        wait_hidden(self.hwnd, 0);
         !EXIT.load(Relaxed)
     }
 
@@ -154,11 +146,33 @@ impl Tray {
         SUSPENDING.swap(false, Relaxed) && !EXIT.load(Relaxed)
     }
 
-    pub fn wait_for_resume(&self) -> bool {
-        wait_hidden(self.hwnd, true)
+    pub fn wait_for_resume(&self, seconds: u32) -> bool {
+        seconds != 0 && wait_hidden(self.hwnd, seconds)
     }
 
-    pub fn attach(&self, cc: &eframe::CreationContext<'_>) {
+    pub fn register(&mut self, slot: usize) -> bool {
+        if self.hwnd.is_null() {
+            return false;
+        }
+        let (mods, key) = match slot {
+            1 => (MOD_ALT, VK_SPACE),
+            2 => (MOD_CONTROL | MOD_SHIFT, VK_SPACE),
+            _ => (MOD_CONTROL | MOD_ALT, VK_SPACE),
+        };
+        unsafe {
+            if self.hotkey {
+                UnregisterHotKey(self.hwnd, ID as i32);
+                RemovePropW(self.hwnd, w!("QuickShell.Hotkey"));
+            }
+            self.hotkey =
+                RegisterHotKey(self.hwnd, ID as i32, mods | MOD_NOREPEAT, key.into()) != 0;
+            if self.hotkey {
+                SetPropW(self.hwnd, w!("QuickShell.Hotkey"), self.hwnd);
+            }
+        }
+        self.hotkey
+    }
+    pub fn attach(&self, cc: &winit::window::Window) {
         if self.hwnd.is_null() {
             return;
         }
@@ -276,29 +290,16 @@ fn add_icon(hwnd: HWND) -> bool {
     {
         *out = c;
     }
-    // 32-bit bottom-up BGRA icon with a dark terminal prompt on mint.
-    let mut pixels = [0u8; 16 * 16 * 4];
-    for y in 0..16i32 {
-        for x in 0..16i32 {
-            let off = (((15 - y) * 16 + x) * 4) as usize;
-            let stroke = (3..=11).contains(&y) && (x + (7 - y).abs() - 7).abs() <= 1
-                || (10..=11).contains(&y) && (9..=13).contains(&x);
-            pixels[off..off + 4].copy_from_slice(if stroke {
-                &[29, 22, 19, 255]
-            } else {
-                &[193, 231, 106, 255]
-            });
-        }
-    }
+    // Use the same multi-resolution icon as Explorer and the task switcher.
     unsafe {
-        info.hIcon = CreateIcon(
-            null_mut(),
-            16,
-            16,
-            1,
-            32,
-            [0u8; 32].as_ptr(),
-            pixels.as_ptr(),
+        let module = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(null());
+        info.hIcon = LoadImageW(
+            module,
+            std::ptr::without_provenance(1),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR,
         );
         if info.hIcon.is_null() {
             return false;
@@ -312,8 +313,8 @@ fn add_icon(hwnd: HWND) -> bool {
 
 // Wait for tray input without polling. A one-shot timeout gives frequently
 // reopened launchers a warm index, then lets the owner reclaim that memory.
-fn wait_hidden(hwnd: HWND, expire: bool) -> bool {
-    let timer = expire && unsafe { SetTimer(hwnd, IDLE, CACHE_MS, None) } != 0;
+fn wait_hidden(hwnd: HWND, seconds: u32) -> bool {
+    let timer = seconds > 0 && unsafe { SetTimer(hwnd, IDLE, seconds * 1000, None) } != 0;
     let mut msg = MSG::default();
     while !OPEN_REQUESTED.load(Relaxed) && !EXIT.load(Relaxed) {
         unsafe {

@@ -1,4 +1,5 @@
 mod dev;
+mod extras;
 mod legacy;
 mod theme;
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
     search::{Kind, Query, Results},
     windows,
 };
-use eframe::egui::{self, *};
+use egui::*;
 pub use theme::Theme;
 
 use std::path::PathBuf;
@@ -45,11 +46,19 @@ pub struct Launcher {
     pub tray: crate::tray::Tray,
     pub theme: Theme,
     requested: Option<Theme>,
+    prefs: Option<extras::Preferences>,
+    preview: Option<extras::Preview>,
+    action: Option<(extras::Action, std::sync::Arc<crate::search::Item>)>,
+    answer: Option<crate::tools::Answer>,
+    recall: Vec<String>,
+    cursor: Option<usize>,
+    draft: String,
 }
 
 impl Launcher {
     pub fn new(theme: Theme, tray: crate::tray::Tray) -> Self {
         let mut engine = Engine::new();
+        engine.settings = crate::settings::Settings::load();
         let scope = std::env::args_os()
             .nth(1)
             .filter(|arg| arg != "--background")
@@ -65,6 +74,13 @@ impl Launcher {
             tray,
             theme,
             requested: None,
+            prefs: None,
+            preview: None,
+            action: None,
+            answer: None,
+            recall: Vec::new(),
+            cursor: None,
+            draft: String::new(),
             input: String::new(),
             tab: 0,
             hits: Results::default(),
@@ -76,13 +92,14 @@ impl Launcher {
         }
     }
 
-    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
-        let ctx = &cc.egui_ctx;
-        self.tray.attach(cc);
+    pub fn attach(&mut self, ctx: &Context, window: &winit::window::Window) {
+        self.tray.attach(window);
+        ctx.set_zoom_factor(self.engine.settings.scale as f32 / 100.);
         let mut style = (*ctx.style()).clone();
         style.visuals = Visuals::dark();
         style.visuals.selection.bg_fill = SELECT;
-        style.visuals.text_cursor.stroke.color = MINT;
+        style.visuals.text_cursor.stroke.color = self.accent();
+        style.visuals.text_cursor.blink = false;
         style.spacing.item_spacing = vec2(6., 0.);
         style.spacing.button_padding = vec2(9., 5.);
         style.visuals.widgets.inactive.weak_bg_fill = PANEL;
@@ -92,7 +109,8 @@ impl Launcher {
         self.engine.wake.set(Some(ctx.clone()));
         self.icons = Some(Icons::new(ctx.clone()));
         if !self.engine.scanning && self.engine.index.count == 0 {
-            self.reload();
+            self.engine.scan(self.scope.clone());
+            self.search();
         }
         self.scroll = true;
     }
@@ -103,13 +121,21 @@ impl Launcher {
         self.pending_enter = None;
     }
 
+    pub fn idle(&self) -> u32 {
+        self.engine.settings.idle
+    }
+
     pub fn release_index(&mut self) {
         self.hits = Results::default();
         self.engine.release();
     }
 
     fn query(&self) -> Query {
-        Query::parse(&self.input, TABS[self.tab].0)
+        let mut q = Query::parse(&self.input, TABS[self.tab].0);
+        if self.engine.settings.learn {
+            q.ranks = self.history.ranks.clone();
+        }
+        q
     }
 
     fn dev_command(&self) -> Option<(Shell, &str)> {
@@ -128,13 +154,20 @@ impl Launcher {
             && !body.trim().is_empty()
         {
             let body = body.to_owned();
+            if self.engine.settings.recall && self.input.len() <= 8192 {
+                self.recall.retain(|c| c != &self.input);
+                self.recall.insert(0, self.input.clone());
+                self.recall.truncate(30);
+                self.cursor = None;
+            }
             self.console
                 .start(self.engine.wake.clone(), shell, body, self.scope.clone());
         }
     }
 
     fn search(&mut self) {
-        let q = if self.dev_command().is_some() {
+        self.answer = crate::tools::Answer::parse(&self.input, self.theme == Theme::Dev);
+        let q = if self.dev_command().is_some() || self.answer.is_some() {
             Query::parse("", None)
         } else {
             self.query()
@@ -153,7 +186,7 @@ impl Launcher {
     }
 
     fn reload(&mut self) {
-        self.engine.scan(self.scope.clone());
+        self.engine.start(self.scope.clone(), true);
         self.search();
     }
 
@@ -161,11 +194,23 @@ impl Launcher {
         let Some(item) = self.hits.get(self.selected) else {
             return;
         };
-        match windows::activate(&item.path, reveal) {
+        self.launch(ctx, item, reveal, false);
+    }
+
+    fn launch(
+        &mut self,
+        ctx: &Context,
+        item: std::sync::Arc<crate::search::Item>,
+        reveal: bool,
+        admin: bool,
+    ) {
+        match windows::launch(&item.path, reveal, admin) {
             Err(message) => self.message = Some(message),
             Ok(()) => {
-                let save_failed =
-                    self.history.record(&item, reveal) && self.history.save().is_err();
+                let save_failed = self
+                    .history
+                    .record(&item, reveal, self.engine.settings.learn)
+                    && self.history.save().is_err();
                 self.console.clear();
                 self.input.clear();
                 self.tab = 0;
@@ -189,7 +234,7 @@ impl Launcher {
         p.rect_filled(
             Rect::from_center_size(c + vec2(13., 0.), vec2(26., 24.)),
             6,
-            MINT,
+            self.accent(),
         );
         p.line(
             vec![c + vec2(6., -5.), c + vec2(11., 0.), c + vec2(6., 5.)],
@@ -219,7 +264,11 @@ impl Launcher {
         p.circle_filled(
             label.left_center() - vec2(10., 0.),
             3.,
-            if ix.skipped > 0 { Color32::GOLD } else { MINT },
+            if ix.skipped > 0 {
+                Color32::GOLD
+            } else {
+                self.accent()
+            },
         );
         for (i, (symbol, tip)) in [
             ("×", "Hide to tray · Ctrl+Q to quit"),
@@ -268,14 +317,15 @@ impl Launcher {
             rect,
             9,
             PANEL,
-            Stroke::new(1_f32, MINT.gamma_multiply(0.75)),
+            Stroke::new(1_f32, self.accent().gamma_multiply(0.75)),
             StrokeKind::Inside,
         );
         let c = rect.left_center() + vec2(23., -2.);
-        ui.painter().circle_stroke(c, 7., Stroke::new(2_f32, MINT));
+        ui.painter()
+            .circle_stroke(c, 7., Stroke::new(2_f32, self.accent()));
         ui.painter().line_segment(
             [c + vec2(5., 5.), c + vec2(11., 11.)],
-            Stroke::new(2_f32, MINT),
+            Stroke::new(2_f32, self.accent()),
         );
         let mut field = rect.shrink2(vec2(45., 8.));
         field.max.x += 30.;
@@ -319,6 +369,7 @@ impl Launcher {
             input.request_focus();
         }
         if input.changed() {
+            self.cursor = None;
             self.console.clear();
             if self.input.is_empty() {
                 self.tab = 0;
@@ -335,10 +386,11 @@ impl Launcher {
             |ui| {
                 for (i, (_, label)) in TABS.iter().enumerate() {
                     let active = i == self.tab;
-                    let text =
-                        RichText::new(*label)
-                            .size(14.)
-                            .color(if active { MINT } else { DIM });
+                    let text = RichText::new(*label).size(14.).color(if active {
+                        self.accent()
+                    } else {
+                        DIM
+                    });
                     let btn = Button::new(text)
                         .fill(if active { SELECT } else { Color32::TRANSPARENT })
                         .stroke(Stroke::NONE)
@@ -387,16 +439,20 @@ impl Launcher {
     }
 
     fn rows(&mut self, ui: &mut Ui) {
+        if self.answer.is_some() {
+            self.answer_row(ui);
+            return;
+        }
         let (light, dim, accent, select, hover) = if self.theme == Theme::Legacy {
             (
                 legacy::INK,
                 legacy::SUB,
-                legacy::ACCENT,
+                self.accent(),
                 legacy::ACTIVE,
                 legacy::FAINT,
             )
         } else {
-            (LIGHT, DIM, MINT, SELECT, PANEL)
+            (LIGHT, DIM, self.accent(), SELECT, PANEL)
         };
         let recent = self.input.trim().is_empty();
         if recent && self.hits.len() == 0 && self.message.is_none() {
@@ -497,6 +553,7 @@ impl Launcher {
                     let response = response
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(item.path.display().to_string());
+                    extras::actions(&response, item.clone(), &mut self.action);
                     let selected = i == self.selected;
                     if response.clicked() {
                         clicked = Some(i);
@@ -626,23 +683,22 @@ fn draw_icon(p: &Painter, center: Pos2, kind: Kind) {
     }
 }
 
-pub struct View<'a>(pub &'a mut Launcher);
-impl eframe::App for View<'_> {
-    fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.0.update(ctx);
-    }
-}
 impl Launcher {
-    fn update(&mut self, ctx: &Context) {
+    pub fn update(&mut self, ctx: &Context) {
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
             self.tray.quit(ctx);
             return;
         }
         self.console.poll();
+        if ctx.style().visuals.text_cursor.stroke.color != self.accent() {
+            ctx.style_mut(|style| style.visuals.text_cursor.stroke.color = self.accent());
+        }
         if let Some(icons) = &mut self.icons {
             icons.update(ctx);
         }
-        if self.engine.updated() {
+        // Hold the current target while a context menu is open.
+        let popup = Popup::is_any_open(ctx);
+        if !popup && self.engine.updated() {
             if self.input.trim().is_empty() {
                 let recent = self.history.recent(&self.engine.index, TABS[self.tab].0);
                 if let Some(old) = self.hits.get(self.selected) {
@@ -653,28 +709,45 @@ impl Launcher {
                         .unwrap_or(0);
                 }
                 self.hits = recent;
-            } else if self.dev_command().is_none() {
+            } else if self.dev_command().is_none() && self.answer.is_none() {
                 self.engine.submit(self.query());
             }
         }
-        if let Some(results) = self.engine.results() {
+        if !popup && let Some(results) = self.engine.results() {
             // Keep an explicitly selected item steady as more drives come online.
             if self.selected != 0
                 && let Some(old) = self.hits.get(self.selected)
             {
                 self.selected = results
-                    .items
-                    .iter()
-                    .position(|r| r.path == old.path)
+                    .position(&old.path)
                     .unwrap_or_else(|| self.selected.min(results.len().saturating_sub(1)));
             }
             self.hits = results;
             self.busy = false;
         }
+        if self.preview.is_none()
+            && self.prefs.is_none()
+            && !self.console.running()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Comma))
+        {
+            self.preferences();
+        }
+        if self.prefs.is_some() || self.preview.is_some() {
+            self.detail_panel(ctx);
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3))
+            && let Some(item) = self.hits.get(self.selected)
+        {
+            self.preview = Some(extras::Preview::new(item));
+            ctx.request_repaint();
+            return;
+        }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let reveal = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let enter = key(Key::Enter) || reveal;
-        let intentional_enter = enter
+        let intentional_enter = !popup
+            && enter
             && !ctx.input(|i| {
                 i.raw.events.iter().any(|event| {
                     matches!(
@@ -694,7 +767,11 @@ impl Launcher {
         if key(Key::F5) {
             self.reload();
         }
-        if key(Key::Escape) {
+        if popup && key(Key::Escape) {
+            Popup::close_all(ctx);
+            ctx.request_repaint();
+        } else if !popup && key(Key::Escape) {
+            self.cursor = None;
             if self.console.running() {
                 self.console.stop();
             } else if self.input.is_empty() && self.tab == 0 {
@@ -711,7 +788,45 @@ impl Launcher {
         }
         let count = self.hits.len().max(1);
         let grid = self.theme == Theme::Legacy && self.input.is_empty();
-        if key(Key::ArrowDown) {
+        let up = key(Key::ArrowUp);
+        let down = key(Key::ArrowDown);
+        let history = self.theme == Theme::Dev
+            && self.engine.settings.recall
+            && !self.console.running()
+            && !self.recall.is_empty()
+            && (self.dev_command().is_some()
+                || self.cursor.is_some()
+                || matches!(
+                    self.input.to_lowercase().as_str(),
+                    "cmd" | "ps" | "powershell"
+                ));
+        if history && (up || down) {
+            if self.cursor.is_none() {
+                self.draft = self.input.clone();
+            }
+            self.cursor = if up {
+                Some(
+                    self.cursor
+                        .map_or(0, |n| (n + 1).min(self.recall.len() - 1)),
+                )
+            } else {
+                self.cursor.and_then(|n| n.checked_sub(1))
+            };
+            self.input = self
+                .cursor
+                .map_or_else(|| self.draft.clone(), |i| self.recall[i].clone());
+            self.console.clear();
+            self.search();
+            let id = Id::new("search-field");
+            if let Some(mut state) = TextEdit::load_state(ctx, id) {
+                let end = egui::text::CCursor::new(self.input.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ctx, id);
+            }
+        }
+        if down && !history {
             self.selected = if grid && count > 5 {
                 if self.selected + 5 < count {
                     self.selected + 5
@@ -723,7 +838,7 @@ impl Launcher {
             };
             self.scroll = true;
         }
-        if key(Key::ArrowUp) {
+        if up && !history {
             self.selected = if grid && count > 5 {
                 if self.selected >= 5 {
                     self.selected - 5
@@ -754,13 +869,26 @@ impl Launcher {
         if let Some(theme) = self.requested.take() {
             self.switch_theme(ctx, theme);
         }
+        self.perform(ctx);
+        if popup && !Popup::is_any_open(ctx) {
+            ctx.request_repaint();
+        }
+        if self.prefs.is_some() || self.preview.is_some() {
+            ctx.request_repaint();
+            return;
+        }
         // Defer quick Enter until the current reply arrives. An edit or Esc cancels it.
         if self.dev_command().is_some() {
             self.pending_enter = None;
             if intentional_enter && !reveal {
                 self.run_command();
             }
-        } else if intentional_enter {
+        } else if let Some(a) = &self.answer {
+            self.pending_enter = None;
+            if intentional_enter && !reveal && a.valid {
+                ctx.copy_text(a.value.clone());
+            }
+        } else if intentional_enter && !Popup::is_any_open(ctx) {
             self.pending_enter = Some(reveal);
         }
         if self.busy {
@@ -794,7 +922,7 @@ impl Launcher {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("Tab   Filter      Enter   Open      Ctrl + Enter   Reveal      Esc   Clear").size(12.).color(DIM));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(if self.tray.hotkey { "Ctrl + Alt + Space" } else { "Hotkey unavailable" }).size(12.).color(MINT));
+                        ui.label(RichText::new(if self.tray.hotkey { extras::KEYS[self.engine.settings.shortcut] } else { "Hotkey unavailable" }).size(12.).color(self.accent()));
                     });
                 });
             });

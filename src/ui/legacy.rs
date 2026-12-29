@@ -55,7 +55,7 @@ impl Launcher {
             ),
         };
         p.circle_filled(center - vec2(0., 28.), 21., ACTIVE);
-        glyph(p, center - vec2(0., 28.), self.tab, ACCENT);
+        glyph(p, center - vec2(0., 28.), self.tab, self.accent());
         p.text(
             center + vec2(0., 17.),
             Align2::CENTER_CENTER,
@@ -86,6 +86,7 @@ impl Launcher {
                 .interact(rect, Id::new(("recent", i)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(&item.title);
+            extras::actions(&row, item.clone(), &mut self.action);
             if row.clicked() {
                 clicked = Some(i);
             }
@@ -102,7 +103,7 @@ impl Launcher {
                     Color32::WHITE,
                 );
             } else {
-                glyph(p, center, 1, ACCENT);
+                glyph(p, center, 1, self.accent());
             }
             let mut text = item.title.clone();
             let font = heading(13.);
@@ -138,7 +139,7 @@ impl Launcher {
         let p = ui.painter();
         let origin = ui.max_rect().left_top();
         let logo = origin + vec2(31., 33.);
-        p.circle_stroke(logo, 10., Stroke::new(4_f32, ACCENT));
+        p.circle_stroke(logo, 10., Stroke::new(4_f32, self.accent()));
         p.line_segment(
             [logo + vec2(3., 3.), logo + vec2(13., 13.)],
             Stroke::new(4_f32, INK),
@@ -164,7 +165,7 @@ impl Launcher {
             if selected || response.hovered() {
                 p.rect_filled(rect, 10, if selected { ACTIVE } else { FAINT });
             }
-            glyph(p, center, i, if selected { ACCENT } else { SUB });
+            glyph(p, center, i, if selected { self.accent() } else { SUB });
             if response.clicked() {
                 self.change_tab(i);
             }
@@ -187,7 +188,7 @@ impl Launcher {
         let color = if self.engine.index.skipped > 0 {
             Color32::GOLD
         } else {
-            ACCENT
+            self.accent()
         };
         p.circle_filled(center + vec2(22., 0.), 3.5, color);
         p.text(
@@ -235,7 +236,7 @@ impl Launcher {
         if button.hovered() {
             p.rect_filled(location, 5, LINE);
         }
-        glyph(p, location.left_center() + vec2(15., 0.), 3, ACCENT);
+        glyph(p, location.left_center() + vec2(15., 0.), 3, self.accent());
         p.text(
             location.left_center() + vec2(32., 0.),
             Align2::LEFT_CENTER,
@@ -245,7 +246,7 @@ impl Launcher {
                 "Location"
             },
             heading(12.),
-            ACCENT,
+            self.accent(),
         );
         if button.clicked() {
             self.location();
@@ -271,14 +272,19 @@ impl Launcher {
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                ui.visuals_mut().text_cursor.stroke.color = ACCENT;
+                ui.visuals_mut().text_cursor.stroke.color = self.accent();
                 ui.visuals_mut().selection.bg_fill = ACTIVE;
                 let (bar, drag) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 62.), Sense::drag());
                 if drag.drag_started() {
                     ctx.send_viewport_cmd(ViewportCommand::StartDrag);
                 }
-                glyph(ui.painter(), bar.left_center() + vec2(14., 0.), 0, ACCENT);
+                glyph(
+                    ui.painter(),
+                    bar.left_center() + vec2(14., 0.),
+                    0,
+                    self.accent(),
+                );
                 let mut field = bar.shrink2(vec2(36., 9.));
                 field.max.x = bar.right() - 178.;
                 self.field(ui, field);

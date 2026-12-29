@@ -5,13 +5,17 @@ mod command;
 mod engine;
 mod history;
 mod icons;
+mod native;
 mod search;
+mod settings;
 mod startup;
+mod tools;
 mod tray;
 mod ui;
+mod watch;
 mod windows;
 
-fn main() -> eframe::Result {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = std::env::args_os().nth(1);
     let option = arg.as_deref().and_then(|s| s.to_str());
     if matches!(option, Some("--enable-startup" | "--disable-startup")) {
@@ -28,34 +32,14 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let mut launcher = ui::Launcher::new(ui::Theme::load(), tray);
+    let mut desktop = native::Desktop::new()?;
     loop {
-        let options = eframe::NativeOptions {
-            viewport: eframe::egui::ViewportBuilder::default()
-                .with_icon(eframe::egui::IconData {
-                    width: 64,
-                    height: 64,
-                    rgba: include_bytes!(concat!(env!("OUT_DIR"), "/icon.rgba")).to_vec(),
-                })
-                .with_inner_size(launcher.theme.size(true, 0))
-                .with_decorations(false)
-                .with_resizable(false),
-            centered: true,
-            run_and_return: true,
-            ..Default::default()
-        };
-        eframe::run_native(
-            "QuickShell",
-            options,
-            Box::new(|cc| {
-                launcher.attach(cc);
-                Ok(Box::new(ui::View(&mut launcher)))
-            }),
-        )?;
+        desktop.show(&mut launcher)?;
         launcher.detach();
         if !launcher.tray.suspended() {
             break;
         }
-        if !launcher.tray.wait_for_resume() {
+        if !launcher.tray.wait_for_resume(launcher.idle()) {
             launcher.release_index();
             if !launcher.tray.wait_for_open() {
                 break;
