@@ -149,7 +149,7 @@ impl Launcher {
     pub(super) fn perform(&mut self, ctx: &Context) {
         if let Some((action, item)) = self.action.take() {
             match action {
-                Action::Copy => ctx.copy_text(item.path.display().to_string()),
+                Action::Copy => self.copy_result(ctx, item.path.display().to_string()),
                 Action::Forget => {
                     self.history.forget(&item);
                     self.search();

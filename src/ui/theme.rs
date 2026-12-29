@@ -217,6 +217,12 @@ impl Launcher {
     }
 
     pub(super) fn status(&self) -> String {
+        if self
+            .copied_until
+            .is_some_and(|t| t > std::time::Instant::now())
+        {
+            return "Copied to clipboard".into();
+        }
         let ix = &self.engine.index;
         let scope = if self.scope.is_some() {
             "Folder"

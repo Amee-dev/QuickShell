@@ -44,6 +44,7 @@ pub struct Launcher {
     scroll: bool,
     busy: bool,
     pending_enter: Option<bool>,
+    copied_until: Option<std::time::Instant>,
     message: Option<&'static str>,
     pub tray: crate::tray::Tray,
     pub theme: Theme,
@@ -93,6 +94,7 @@ impl Launcher {
             scroll: false,
             busy: false,
             pending_enter: None,
+            copied_until: None,
             message: None,
         }
     }
@@ -170,7 +172,15 @@ impl Launcher {
         }
     }
 
+    fn copy_result(&mut self, ctx: &Context, text: String) {
+        ctx.copy_text(text);
+        let delay = std::time::Duration::from_millis(1400);
+        self.copied_until = Some(std::time::Instant::now() + delay);
+        ctx.request_repaint_after(delay);
+    }
+
     fn search(&mut self) {
+        self.copied_until = None;
         self.answer = crate::tools::Answer::parse(&self.input, self.theme == Theme::Dev);
         let q = if self.shell_command().is_some() || self.answer.is_some() {
             Query::parse("", None)
@@ -768,7 +778,7 @@ impl Launcher {
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::P))
             && let Some(item) = self.hits.get(self.selected)
         {
-            ctx.copy_text(item.path.display().to_string());
+            self.copy_result(ctx, item.path.display().to_string());
         }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3))
             && let Some(item) = self.hits.get(self.selected)
@@ -935,7 +945,7 @@ impl Launcher {
         } else if let Some(a) = &self.answer {
             self.pending_enter = None;
             if intentional_enter && !reveal && a.valid {
-                ctx.copy_text(a.value.clone());
+                self.copy_result(ctx, a.value.clone());
             }
         } else if intentional_enter && !Popup::is_any_open(ctx) {
             self.pending_enter = Some(reveal);
@@ -1057,5 +1067,29 @@ mod tests {
         app.search();
         assert!(app.shell_command().is_none() && app.busy);
         assert!(app.recall.is_empty());
+    }
+
+    #[test]
+    fn command_run_and_recall_do_not_depend_on_theme() {
+        let mut app = Launcher::new(Theme::Classic, crate::tray::Tray::detached());
+        app.engine.settings = Default::default();
+        for theme in [Theme::Classic, Theme::Legacy, Theme::Dev] {
+            app.theme = theme;
+            app.input = format!("cmd echo {}", theme.name());
+            app.search();
+            app.run_command();
+            let start = std::time::Instant::now();
+            while app.console.running() {
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                app.console.poll();
+            }
+            assert_eq!(app.console.text.trim(), theme.name());
+            assert_eq!(app.recall[0], app.input);
+        }
+        assert_eq!(app.recall.len(), 3);
+        app.engine.settings.commands = false;
+        app.run_command();
+        assert!(!app.console.running());
     }
 }

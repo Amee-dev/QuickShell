@@ -4,6 +4,7 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Guide {
     page: usize,
+    copied: Option<&'static str>,
 }
 
 struct Topic {
@@ -19,11 +20,11 @@ const TOPICS: &[Topic] = &[
         entries: &[
             (
                 "notepad",
-                "Use ↑ and ↓ to select, then Enter to open. The empty field lists up to ten apps you opened here.",
+                "Use Up and Down to select, then Enter to open. The empty field lists up to ten apps you opened here.",
             ),
             (
                 "drive:d ext:pdf",
-                "Combine a drive, extension and optional words. Try size:>1gb or size:<500kb to narrow results.",
+                "Combine filters. Use in:games to match a folder path. Try size:>1gb or size:<500kb to narrow results.",
             ),
             (
                 "*.rs",
@@ -61,7 +62,7 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Recall",
-                "Type cmd or ps and use ↑ / ↓. History is shared across shells. Check the recalled prefix before pressing Enter. Clear or disable history in Settings → Commands.",
+                "Type cmd or ps and use Up or Down. History is shared across shells. Check the recalled prefix before pressing Enter. Clear or disable history in the Commands tab.",
             ),
             (
                 "Literal search",
@@ -74,7 +75,7 @@ const TOPICS: &[Topic] = &[
         intro: "Use the theme menu for Settings and Help. Esc returns to the previous view.",
         entries: &[
             (
-                "Tab  ·  ↑  ↓",
+                "Tab  ·  Up / Down",
                 "Cycle filters and move between results. Page Up and Page Down jump through long lists.",
             ),
             (
@@ -89,7 +90,7 @@ const TOPICS: &[Topic] = &[
             ("F3  ·  F8", "Preview a result or cycle themes."),
             (
                 "Ctrl+,  ·  F1",
-                "Open Settings or toggle this guide. Use ← and → here to switch topics.",
+                "Open Settings or toggle this guide. Use Left and Right here to switch topics.",
             ),
             (
                 "Esc  ·  Ctrl+Q",
@@ -145,7 +146,7 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Tray",
-                "Right-click the tray icon to toggle Start at sign-in or quit. Set the global shortcut in Settings → Shortcuts.",
+                "Right-click the tray icon to toggle Start at sign-in or quit. Set the global shortcut in the Shortcuts tab.",
             ),
         ],
     },
@@ -201,8 +202,14 @@ impl Launcher {
                                 }
                             }
                             ui.add_space(12.);
-                            ui.label(RichText::new("←  →   Switch topics").small().color(DIM));
+                            ui.label(RichText::new("Left / Right   Topics").small().color(DIM));
                             ui.separator();
+                            ui.label(
+                                RichText::new("Click an example to copy it.")
+                                    .small()
+                                    .color(DIM),
+                            );
+                            ui.add_space(8.);
                             ui.label(RichText::new("Show launcher").small().color(DIM));
                             ui.label(if self.tray.hotkey {
                                 extras::KEYS[self.engine.settings.shortcut]
@@ -219,10 +226,45 @@ impl Launcher {
                         ScrollArea::vertical()
                             .id_salt(("guide", active.page))
                             .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.;
                                 for &(title, detail) in topic.entries {
-                                    ui.label(RichText::new(title).strong().color(LIGHT));
+                                    let example = matches!(
+                                        title,
+                                        "notepad"
+                                            | "drive:d ext:pdf"
+                                            | "*.rs"
+                                            | "appdata"
+                                            | "cmd ipconfig"
+                                            | "ps Get-Date"
+                                            | "250*4+15"
+                                    );
+                                    if example {
+                                        let response = ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(title).monospace().color(accent),
+                                                )
+                                                .fill(PANEL),
+                                            )
+                                            .on_hover_text("Copy example");
+                                        if response.clicked() {
+                                            ctx.copy_text(title.to_owned());
+                                            active.copied = Some(title);
+                                        }
+                                        if active.copied == Some(title) {
+                                            ui.painter().text(
+                                                response.rect.right_center() + vec2(8., 0.),
+                                                Align2::LEFT_CENTER,
+                                                "Copied",
+                                                FontId::proportional(12.),
+                                                DIM,
+                                            );
+                                        }
+                                    } else {
+                                        ui.label(RichText::new(title).strong().color(LIGHT));
+                                    }
                                     ui.label(RichText::new(detail).color(Color32::from_gray(195)));
-                                    ui.add_space(3.);
+                                    ui.add_space(5.);
                                 }
                             });
                     });
