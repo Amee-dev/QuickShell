@@ -41,31 +41,23 @@ fn icon() -> Vec<u8> {
     let mut images = Vec::new();
     for size in sizes {
         let offset = (6 + 16 * sizes.len() + images.len()) as u32;
-        let mask = size.div_ceil(32) * 4 * size;
-        let length = 40 + 4 * size * size + mask;
+        // ICO supports lossless PNG payloads, so even the large Explorer
+        // icon costs only a few KiB. Encoding happens only during the build.
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, size, size);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&logo(size))
+                .unwrap();
+        }
         ico.extend([size as u8, size as u8, 0, 0, 1, 0, 32, 0]);
-        ico.extend(length.to_le_bytes());
+        ico.extend((bytes.len() as u32).to_le_bytes());
         ico.extend(offset.to_le_bytes());
-        for field in [
-            40,
-            size,
-            size * 2,
-            0x00200001,
-            0,
-            4 * size * size,
-            0,
-            0,
-            0,
-            0,
-        ] {
-            images.extend(field.to_le_bytes());
-        }
-        for line in logo(size).chunks_exact(4 * size as usize).rev() {
-            for p in line.as_chunks::<4>().0 {
-                images.extend([p[2], p[1], p[0], p[3]]);
-            }
-        }
-        images.resize(images.len() + mask as usize, 0);
+        images.extend(bytes);
     }
     ico.extend(images);
     ico

@@ -1284,10 +1284,11 @@ dependencies = [
 
 [[package]]
 name = "quickshell"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "egui",
  "egui-winit",
+ "png",
  "raw-window-handle",
  "rfd",
  "windows-sys 0.61.2",
