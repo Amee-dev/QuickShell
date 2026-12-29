@@ -297,7 +297,10 @@ impl Index {
             }
         }
         for (q, item) in special {
-            if !query.in_scope(&item.path) || query.ext.is_some() || query.size.is_some() {
+            if !query.in_scope(item.path.parent().unwrap_or(&item.path))
+                || query.ext.is_some()
+                || query.size.is_some()
+            {
                 continue;
             }
             best.push(Ranked {
@@ -326,6 +329,14 @@ impl Index {
         };
         let mut lower = String::new();
         for block in &self.blocks {
+            if query.kind == Some(Kind::App)
+                && block
+                    .extras
+                    .as_ref()
+                    .is_none_or(|x| x.executables.is_empty())
+            {
+                continue;
+            }
             if !query.in_scope(&block.dir) {
                 continue;
             }
@@ -526,6 +537,7 @@ pub struct Query {
     pattern: bool,
     drive: Option<u8>,
     ext: Option<String>,
+    folder: Option<String>,
     size: Option<(char, u64)>,
     pub ranks: Vec<(PathBuf, u32)>,
 }
@@ -535,6 +547,7 @@ impl Query {
         let text = input.trim().trim_matches('"').trim().to_lowercase();
         let mut drive = None;
         let mut ext = None;
+        let mut folder = None;
         let mut size = None;
         let mut words = Vec::new();
         for word in text.split_whitespace() {
@@ -543,6 +556,10 @@ impl Query {
                 && d.as_bytes()[0].is_ascii_alphabetic()
             {
                 drive = Some(d.as_bytes()[0]);
+            } else if let Some(part) = word.strip_prefix("in:")
+                && !part.is_empty()
+            {
+                folder = Some(part.replace('/', r"\"));
             } else if let Some(e) = word.strip_prefix("ext:").map(|e| e.trim_start_matches('.'))
                 && !e.is_empty()
             {
@@ -553,7 +570,7 @@ impl Query {
                 words.push(word);
             }
         }
-        let text = if drive.is_none() && ext.is_none() && size.is_none() {
+        let text = if drive.is_none() && ext.is_none() && size.is_none() && folder.is_none() {
             text
         } else if words.is_empty() {
             "*".into()
@@ -575,6 +592,7 @@ impl Query {
             compact,
             pattern,
             drive,
+            folder,
             ext,
             size,
             ranks: Vec::new(),
@@ -591,6 +609,15 @@ impl Query {
         self.drive.is_none_or(|d| {
             let bytes = path.as_os_str().as_encoded_bytes();
             bytes.get(1) == Some(&b':') && bytes[0].eq_ignore_ascii_case(&d)
+        }) && self.folder.as_ref().is_none_or(|part| {
+            let dir = path.to_string_lossy();
+            if dir.is_ascii() && part.is_ascii() {
+                dir.as_bytes()
+                    .windows(part.len())
+                    .any(|w| w.eq_ignore_ascii_case(part.as_bytes()))
+            } else {
+                dir.to_lowercase().contains(part)
+            }
         })
     }
     fn quality(&self, name: &str, app: bool) -> Option<Quality> {
@@ -1075,5 +1102,23 @@ mod tests {
         for (r, n) in block.rows.iter().zip(sizes) {
             assert_eq!(block.size(r), n);
         }
+    }
+
+    #[test]
+    fn parent_filter_combines_with_kind_drive_and_patterns() {
+        let mut ix = Index::default();
+        for dir in [r"D:\Games\Demo", r"D:\Archive", r"C:\Games"] {
+            ix.add_entry(Path::new(dir), "sample.exe", Kind::App);
+            ix.add_entry(Path::new(dir), "sample.pdf", Kind::File);
+        }
+        for filter in ["in:games drive:d *.exe", "in:games/demo sample"] {
+            let hits = ix.search(&Query::parse(filter, Some(Kind::App)));
+            assert_eq!(hits.len(), 1);
+            assert_eq!(
+                hits.get(0).unwrap().path,
+                Path::new(r"D:\Games\Demo\sample.exe")
+            );
+        }
+        assert_eq!(ix.search(&Query::parse("in:GAMES ext:PDF", None)).len(), 2);
     }
 }
