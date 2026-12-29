@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ const HIDDEN_SYSTEM_OR_REPARSE: u32 = 0x2 | 0x4 | 0x400;
 pub struct Catalog {
     pub index: Index,
     apps: HashSet<String>,
-    pub visited: HashMap<PathBuf, u64>,
+    pub visited: HashMap<Arc<Path>, u64>,
     pub exclusions: Vec<PathBuf>,
 }
 
@@ -46,7 +47,7 @@ impl Catalog {
             if cancel.load(Ordering::Relaxed) {
                 return;
             }
-            if self.visited.contains_key(&folder)
+            if self.visited.contains_key(folder.as_path())
                 || self.exclusions.iter().any(|p| folder.starts_with(p))
             {
                 continue;
@@ -58,7 +59,8 @@ impl Catalog {
                 self.index.skipped += 1;
                 continue;
             };
-            self.visited.insert(folder.clone(), stamp);
+            let dir: Arc<Path> = Arc::from(folder.as_path());
+            self.visited.insert(dir.clone(), stamp);
             let base = pending.len();
             for entry in entries {
                 if cancel.load(Ordering::Relaxed) {
@@ -110,7 +112,7 @@ impl Catalog {
                         self.app(stem, entry.path());
                     }
                 } else {
-                    self.index.add_sized(&folder, title, kind, meta.len());
+                    self.index.add_shared(&dir, title, kind, meta.len());
                     if self.index.count - count >= 4096
                         && last.elapsed() >= Duration::from_millis(300)
                     {
@@ -146,7 +148,7 @@ impl Catalog {
     ) -> bool {
         let mut dirty = HashSet::new();
         for path in changed {
-            if self.visited.contains_key(&path) || roots.contains(&path) {
+            if self.visited.contains_key(path.as_path()) || roots.contains(&path) {
                 dirty.insert(path.clone());
             }
             if let Some(parent) = path.parent()
@@ -173,7 +175,7 @@ impl Catalog {
         self.index
             .remove_directories(|dir| dirty.contains(dir) || gone(dir));
         self.visited
-            .retain(|dir, _| !dirty.contains(dir) && !gone(dir));
+            .retain(|dir, _| !dirty.contains(dir.as_ref()) && !gone(dir));
         let mut pending: Vec<_> = dirty.into_iter().filter(|dir| !gone(dir)).collect();
         pending.sort();
         self.walk(pending, false, cancel, excluded, |_| {});
@@ -190,7 +192,7 @@ impl Catalog {
                 || fs::symlink_metadata(dir)
                     .map_or(true, |m| !m.is_dir() || m.last_write_time() != *stamp)
             {
-                paths.insert(dir.clone());
+                paths.insert(dir.to_path_buf());
             }
         }
         paths

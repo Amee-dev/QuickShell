@@ -23,18 +23,25 @@ pub struct Item {
 // Each block owns its leaf names in one buffer. Parent paths and their depths
 // are stored once per directory. A block never exceeds the range of a u16 ID.
 const BLOCK_SIZE: usize = 32_768;
-#[derive(Default)]
 struct Block {
     names: String,
-    dir: PathBuf,
+    dir: Arc<Path>,
     depth: usize,
     rows: Vec<Row>,
+    extras: Option<Box<Extras>>,
+}
+
+#[derive(Default)]
+struct Extras {
     executables: Vec<u16>,
+    large: Vec<u64>,
 }
 struct Row {
     end_kind: u32,
     mask: u32,
-    size: u64,
+    // Small files store their exact byte count. The high bit selects
+    // an entry in this block's sparse table of full 64-bit lengths.
+    size: u32,
 }
 impl Row {
     // 32,768 leaf names of up to 255 Windows characters fit in 30 bits.
@@ -69,12 +76,33 @@ impl Block {
     fn compact(&mut self) {
         self.names.shrink_to_fit();
         self.rows.shrink_to_fit();
-        self.executables.shrink_to_fit();
+        if let Some(extra) = &mut self.extras {
+            extra.executables.shrink_to_fit();
+            extra.large.shrink_to_fit();
+        }
+    }
+    fn size(&self, row: &Row) -> u64 {
+        if row.size < (1 << 31) {
+            row.size.into()
+        } else {
+            self.extras.as_ref().expect("large file table").large[(row.size & 0x7fff_ffff) as usize]
+        }
     }
     fn push(&mut self, title: &str, kind: Kind, size: u64) {
         if kind == Kind::App {
-            self.executables.push(self.rows.len() as u16);
+            self.extras
+                .get_or_insert_with(Default::default)
+                .executables
+                .push(self.rows.len() as u16);
         }
+        let size = if size < 1 << 31 {
+            size as u32
+        } else {
+            let table = &mut self.extras.get_or_insert_with(Default::default).large;
+            let id = table.len() as u32;
+            table.push(size);
+            (1 << 31) | id
+        };
         self.names.push_str(title);
         self.rows.push(Row {
             end_kind: self.names.len() as u32 | ((kind as u32) << 30),
@@ -149,20 +177,27 @@ impl Index {
     }
 
     pub fn add_sized(&mut self, parent: &Path, title: &str, kind: Kind, size: u64) {
+        self.add_shared(&Arc::from(parent), title, kind, size)
+    }
+
+    // The live directory map and every block for that directory share one allocation.
+    pub fn add_shared(&mut self, parent: &Arc<Path>, title: &str, kind: Kind, size: u64) {
         if kind == Kind::Folder && self.places.contains_key(&parent.join(title)) {
             return;
         }
         if let Some(block) = self.blocks.last_mut().and_then(Arc::get_mut)
-            && block.dir.as_os_str() == parent.as_os_str()
+            && (Arc::ptr_eq(&block.dir, parent) || block.dir.as_os_str() == parent.as_os_str())
             && block.rows.len() < BLOCK_SIZE
         {
             block.push(title, kind, size);
         } else {
             self.compact_tail();
             let mut block = Block {
-                dir: parent.into(),
+                dir: parent.clone(),
                 depth: parent.components().count(),
-                ..Default::default()
+                names: String::new(),
+                rows: Vec::new(),
+                extras: None,
             };
             block.push(title, kind, size);
             self.blocks.push(Arc::new(block));
@@ -192,9 +227,12 @@ impl Index {
         let name = path.file_name()?.to_str()?;
         let parent = path.parent()?;
         for block in &self.blocks {
-            for &id in &block.executables {
+            let Some(extra) = &block.extras else {
+                continue;
+            };
+            for &id in &extra.executables {
                 let i = id as usize;
-                if block.name(i) == name && block.dir == parent {
+                if block.name(i) == name && block.dir.as_ref() == parent {
                     return Some(block.item(i));
                 }
             }
@@ -306,7 +344,7 @@ impl Index {
                     continue;
                 }
                 if let Some((op, bytes)) = query.size
-                    && (row.kind() == Kind::Folder || !compare(row.size, op, bytes))
+                    && (row.kind() == Kind::Folder || !compare(block.size(row), op, bytes))
                 {
                     continue;
                 }
@@ -347,7 +385,7 @@ impl Index {
                     ids.push(i as u16);
                     continue;
                 }
-                let (dir, depth) = (&block.dir, block.depth);
+                let (dir, depth) = (block.dir.as_ref(), block.depth);
                 let candidate = Ranked {
                     key: (
                         q,
@@ -427,7 +465,7 @@ impl Results {
         let name = path.file_name()?.to_str()?;
         self.groups
             .iter()
-            .filter(|g| g.block.dir == parent)
+            .filter(|g| g.block.dir.as_ref() == parent)
             .find_map(|g| {
                 g.ids
                     .iter()
@@ -942,14 +980,27 @@ mod tests {
             },
         );
         let ix = catalog.index;
+        let mut shared = 0;
+        for b in &ix.blocks {
+            let (key, _) = catalog.visited.get_key_value(b.dir.as_ref()).unwrap();
+            assert!(Arc::ptr_eq(&b.dir, key));
+            shared += key.as_os_str().len();
+        }
+        println!(
+            "Shared {} directory blocks, {:.2} MiB of repeated path bytes avoided",
+            ix.blocks.len(),
+            shared as f64 / 1048576.
+        );
         let bytes = ix
             .blocks
             .iter()
             .map(|b| {
                 b.names.capacity()
                     + b.rows.capacity() * size_of::<Row>()
-                    + b.executables.capacity() * 2
-                    + b.dir.capacity()
+                    + b.extras.as_ref().map_or(0, |e| {
+                        size_of::<Extras>() + e.executables.capacity() * 2 + e.large.capacity() * 8
+                    })
+                    + b.dir.as_os_str().len()
                     + size_of::<Block>()
             })
             .sum::<usize>();
@@ -1005,5 +1056,24 @@ mod tests {
         q.text = "tes".into();
         q.compact = "tes".into();
         assert_eq!(ix.search(&q).items[0].title, "tes.exe");
+    }
+
+    #[test]
+    fn compact_sizes_keep_exact_byte_counts() {
+        assert_eq!(size_of::<Row>(), 12);
+        let mut block = Block {
+            dir: Arc::from(Path::new("")),
+            depth: 0,
+            names: String::new(),
+            rows: Vec::new(),
+            extras: None,
+        };
+        let sizes = [0, 1, (1 << 31) - 1, 1 << 31, 55, 1 << 32, u64::MAX];
+        for n in sizes {
+            block.push("file", Kind::File, n);
+        }
+        for (r, n) in block.rows.iter().zip(sizes) {
+            assert_eq!(block.size(r), n);
+        }
     }
 }

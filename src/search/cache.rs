@@ -100,7 +100,7 @@ pub fn save(file: &Path, roots: &[PathBuf], c: &Catalog, cancel: &AtomicBool) ->
         for (i, row) in b.rows.iter().enumerate() {
             put(&mut w, b.name(i))?;
             w.write_all(&[row.kind() as u8])?;
-            w.write_all(&row.size.to_le_bytes())?;
+            w.write_all(&b.size(row).to_le_bytes())?;
         }
     }
     w.0.write_all(&w.1.to_le_bytes())?;
@@ -132,7 +132,7 @@ pub fn load(
     check(text(&buf)? == key(roots, &c.exclusions))?;
     let dirs = count(&mut r)?;
     check(dirs <= 500_000)?;
-    let mut visited = HashMap::new();
+    let mut visited: HashMap<Arc<Path>, u64> = HashMap::new();
     for _ in 0..dirs {
         string(&mut r, &mut buf)?;
         let dir = PathBuf::from(text(&buf)?);
@@ -144,7 +144,7 @@ pub fn load(
                 })
                 && !c.exclusions.iter().any(|p| dir.starts_with(p)),
         )?;
-        visited.insert(dir, u64::from_le_bytes(number(&mut r)?));
+        visited.insert(dir.into(), u64::from_le_bytes(number(&mut r)?));
     }
     let mut ix = c.index.clone();
     let blocks = count(&mut r)?;
@@ -153,7 +153,9 @@ pub fn load(
         check(!cancel.load(Ordering::Relaxed))?;
         string(&mut r, &mut buf)?;
         let dir = PathBuf::from(text(&buf)?);
-        check(visited.contains_key(&dir))?;
+        let (dir, _) = visited
+            .get_key_value(dir.as_path())
+            .ok_or(io::ErrorKind::InvalidData)?;
         let n = count(&mut r)?;
         check(n <= BLOCK_SIZE && ix.count + n <= MAX_ROWS)?;
         for _ in 0..n {
@@ -177,7 +179,7 @@ pub fn load(
                 2 => Kind::File,
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             };
-            ix.add_sized(&dir, s, kind, u64::from_le_bytes(number(&mut r)?));
+            ix.add_shared(dir, s, kind, u64::from_le_bytes(number(&mut r)?));
         }
     }
     check(u64::from_le_bytes(number(&mut r.0)?) == r.1 && r.0.read(&mut [0])? == 0)?;
@@ -195,7 +197,7 @@ fn cache_round_trip_and_corruption_rejection() {
     let roots = [PathBuf::from(r"D:\Games")];
     let mut c = Catalog::default();
     let cancel = AtomicBool::new(false);
-    c.visited.insert(roots[0].clone(), 1);
+    c.visited.insert(roots[0].clone().into(), 1);
     c.index.add_sized(&roots[0], "test.exe", Kind::App, 5000);
     save(&tmp, &roots, &c, &cancel).unwrap();
     let mut restored = Catalog::default();
