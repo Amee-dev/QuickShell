@@ -6,15 +6,15 @@ QuickShell is a keyboard launcher for Windows written in Rust. Type `notepad` to
 
 ## Getting started
 
-Save `QuickShell.exe` in a writable folder and run it. No installation is required. Press **F1** for the built-in guide. Use the left and right arrow keys to switch topics and **Esc** to return to the launcher.
+Save `QuickShell.exe` in a writable folder and run it. No installation is required. Press **F1** for the built-in guide. Use the left and right arrow keys to switch topics. Click an example to copy it, then press **Esc** to return to the launcher.
 
 QuickShell searches local fixed drives by default. Apps and folder shortcuts are available first. File results appear as indexing progresses.
 
-### Upgrading from v0.3.0
+### Upgrading
 
-Press **Ctrl + Q** to quit QuickShell, then replace `QuickShell.exe` in the same folder. On first use, QuickShell moves your settings, layout and recent apps into `Data` beside the executable. Existing files in `Data` take precedence. If you move QuickShell later, keep that folder with it.
+Press **Ctrl + Q** to quit QuickShell, then replace `QuickShell.exe` in the same folder. Keep the `Data` folder beside the executable to preserve your settings, layout and recent apps.
 
-**Command prefixes now work in every layout.** To search for a file whose name begins with `cmd`, `ps` or `powershell` followed by a space, quote the full name, for example `"cmd notes.txt"`. You can also disable commands in **Settings → Commands**.
+If you’re upgrading from v0.3.0, QuickShell moves your preferences and recent apps into `Data` on first use. Existing files in `Data` take precedence.
 
 ## Search
 
@@ -22,12 +22,15 @@ Press **Ctrl + Q** to quit QuickShell, then replace `QuickShell.exe` in the same
 | --- | --- |
 | `notepad` | Find an app by name |
 | `*.pdf` | List indexed PDFs |
+| `in:reports *.pdf` | Find PDFs with “reports” anywhere in the parent folder path |
 | `drive:d ext:pdf size:>1mb` | Find PDFs larger than 1 MiB on drive D |
 | `report ext:csv` | Find CSV files with “report” in the name |
 | `appdata` | Open your AppData folder |
 | `=(12+8)/4` | Calculate the result and press Enter to copy it |
 
-Combine `drive:`, `ext:` and `size:` in any order. Size comparisons accept `<`, `>` and `=`. Units use powers of 1024.
+Use `in:` with a case-insensitive path fragment. For example, `in:reports/2026` matches files under `Reports\2026` and its subfolders. Both slash styles work. The filter stops at the first space, so use a distinctive part of a folder name such as `in:projects` for `Client Projects`.
+
+Combine `in:`, `drive:`, `ext:` and `size:` in any order. Size comparisons accept `<`, `>` and `=`. Units use powers of 1024.
 
 Press **F3** to see file details and preview up to 12 KiB of supported text or source files. PDFs and images show details only. Right-click a result to copy its path or reveal it in Explorer. Executables also offer **Run as administrator**.
 
@@ -65,6 +68,8 @@ Press **Ctrl + ,** to open Settings. Select **Save** to apply changes.
 Press **F8** to switch layouts. Legacy shows recent apps in a grid. Classic uses a compact list. Dev uses a terminal-style prompt and numbered results.
 
 In any layout, type `cmd echo hello` or `ps Get-Date` and press **Enter** or select **Run**. Output appears in the launcher. Each command runs in a separate process with your Windows permissions. Review the full command before running it. Press **Esc** to stop it. Hiding QuickShell leaves the command running.
+
+To search for a filename that starts with `cmd`, `ps` or `powershell` followed by a space, quote the full name, for example `"cmd notes.txt"`.
 
 To recall a command, type `cmd` or `ps` followed by a space, then use the up and down arrow keys. History is shared across shells, so check the prefix before pressing **Enter**. QuickShell keeps up to 30 commands in memory until you quit. Arguments may contain sensitive information. Manage history in **Settings → Commands**.
 
