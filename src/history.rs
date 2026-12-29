@@ -48,12 +48,9 @@ impl History {
         let items: Vec<_> = self
             .paths
             .iter()
-            .filter_map(|path| index.apps.get(path).cloned())
+            .filter_map(|path| index.recent_app(path))
             .collect();
-        Results {
-            total: items.len(),
-            items,
-        }
+        Results::recent(items)
     }
 
     pub fn clear(&mut self) {

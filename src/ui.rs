@@ -1,4 +1,8 @@
+mod dev;
+mod legacy;
+mod theme;
 use crate::{
+    command::{self, Console, Shell},
     engine::Engine,
     history::History,
     icons::Icons,
@@ -6,6 +10,8 @@ use crate::{
     windows,
 };
 use eframe::egui::{self, *};
+pub use theme::Theme;
+
 use std::path::PathBuf;
 
 const BG: Color32 = Color32::from_rgb(19, 22, 29);
@@ -23,7 +29,8 @@ const TABS: [(Option<Kind>, &str); 4] = [
 ];
 
 pub struct Launcher {
-    icons: Icons,
+    icons: Option<Icons>,
+    console: Console,
     history: History,
     engine: Engine,
     scope: Option<PathBuf>,
@@ -35,32 +42,29 @@ pub struct Launcher {
     busy: bool,
     pending_enter: Option<bool>,
     message: Option<&'static str>,
-    hotkey: bool,
+    pub tray: crate::tray::Tray,
+    pub theme: Theme,
+    requested: Option<Theme>,
 }
 
 impl Launcher {
-    pub fn new(ctx: &Context) -> Self {
-        let mut style = (*ctx.style()).clone();
-        style.visuals = Visuals::dark();
-        style.visuals.selection.bg_fill = SELECT;
-        style.visuals.text_cursor.stroke.color = MINT;
-        style.spacing.item_spacing = vec2(6., 0.);
-        style.spacing.button_padding = vec2(9., 5.);
-        style.visuals.widgets.inactive.weak_bg_fill = PANEL;
-        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
-        ctx.set_style(style);
-        let mut engine = Engine::new(ctx.clone());
+    pub fn new(theme: Theme, tray: crate::tray::Tray) -> Self {
+        let mut engine = Engine::new();
         let scope = std::env::args_os()
             .nth(1)
+            .filter(|arg| arg != "--background")
             .and_then(|s| std::path::absolute(s).ok())
             .filter(|p| p.is_dir());
         engine.scan(scope.clone());
         Self {
-            icons: Icons::new(ctx.clone()),
+            icons: None,
+            console: Console::default(),
             history: History::load(),
             engine,
             scope,
-            hotkey: windows::hotkey(ctx.clone()),
+            tray,
+            theme,
+            requested: None,
             input: String::new(),
             tab: 0,
             hits: Results::default(),
@@ -72,12 +76,69 @@ impl Launcher {
         }
     }
 
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>) {
+        let ctx = &cc.egui_ctx;
+        self.tray.attach(cc);
+        let mut style = (*ctx.style()).clone();
+        style.visuals = Visuals::dark();
+        style.visuals.selection.bg_fill = SELECT;
+        style.visuals.text_cursor.stroke.color = MINT;
+        style.spacing.item_spacing = vec2(6., 0.);
+        style.spacing.button_padding = vec2(9., 5.);
+        style.visuals.widgets.inactive.weak_bg_fill = PANEL;
+        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+        ctx.set_style(style);
+        theme::load_fonts(ctx);
+        self.engine.wake.set(Some(ctx.clone()));
+        self.icons = Some(Icons::new(ctx.clone()));
+        if !self.engine.scanning && self.engine.index.count == 0 {
+            self.reload();
+        }
+        self.scroll = true;
+    }
+
+    pub fn detach(&mut self) {
+        self.engine.wake.set(None);
+        self.icons = None;
+        self.pending_enter = None;
+    }
+
+    pub fn release_index(&mut self) {
+        self.hits = Results::default();
+        self.engine.release();
+    }
+
     fn query(&self) -> Query {
         Query::parse(&self.input, TABS[self.tab].0)
     }
 
+    fn dev_command(&self) -> Option<(Shell, &str)> {
+        if self.theme == Theme::Dev {
+            command::parse(&self.input)
+        } else {
+            None
+        }
+    }
+
+    fn run_command(&mut self) {
+        if self.console.running() {
+            return;
+        }
+        if let Some((shell, body)) = self.dev_command()
+            && !body.trim().is_empty()
+        {
+            let body = body.to_owned();
+            self.console
+                .start(self.engine.wake.clone(), shell, body, self.scope.clone());
+        }
+    }
+
     fn search(&mut self) {
-        let q = self.query();
+        let q = if self.dev_command().is_some() {
+            Query::parse("", None)
+        } else {
+            self.query()
+        };
         self.busy = !q.text.is_empty();
         self.pending_enter = None;
         self.hits = if self.input.trim().is_empty() {
@@ -97,20 +158,22 @@ impl Launcher {
     }
 
     fn open(&mut self, ctx: &Context, reveal: bool) {
-        let Some(item) = self.hits.items.get(self.selected) else {
+        let Some(item) = self.hits.get(self.selected) else {
             return;
         };
         match windows::activate(&item.path, reveal) {
             Err(message) => self.message = Some(message),
             Ok(()) => {
-                let save_failed = self.history.record(item, reveal) && self.history.save().is_err();
+                let save_failed =
+                    self.history.record(&item, reveal) && self.history.save().is_err();
+                self.console.clear();
                 self.input.clear();
                 self.tab = 0;
                 self.search();
                 if save_failed {
                     self.message = Some("Could not save recent apps.");
                 }
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                self.tray.hide(ctx, false);
             }
         }
     }
@@ -143,20 +206,9 @@ impl Launcher {
             FontId::proportional(17.),
             LIGHT,
         );
+        self.theme_picker(ui, c + vec2(183., 0.));
         let ix = &self.engine.index;
-        let status = if self.engine.scanning {
-            "Indexing…".to_owned()
-        } else {
-            format!(
-                "{} indexed{}",
-                ix.count,
-                if ix.skipped > 0 {
-                    format!(" · {} skipped", ix.skipped)
-                } else {
-                    String::new()
-                }
-            )
-        };
+        let status = self.status();
         let label = p.text(
             r - vec2(111., 0.),
             Align2::RIGHT_CENTER,
@@ -170,8 +222,8 @@ impl Launcher {
             if ix.skipped > 0 { Color32::GOLD } else { MINT },
         );
         for (i, (symbol, tip)) in [
-            ("×", "Close"),
-            ("−", "Minimize"),
+            ("×", "Hide to tray · Ctrl+Q to quit"),
+            ("−", "Hide to tray"),
             ("⟳", "Refresh index  F5"),
         ]
         .iter()
@@ -185,7 +237,11 @@ impl Launcher {
                     Sense::click(),
                 )
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text(*tip);
+                .on_hover_text(if i == 2 {
+                    self.refresh_tip()
+                } else {
+                    tip.to_string()
+                });
             if resp.hovered() {
                 p.rect_filled(resp.rect, 5, EDGE);
             }
@@ -198,8 +254,8 @@ impl Launcher {
             );
             if resp.clicked() {
                 match i {
-                    0 => ui.ctx().send_viewport_cmd(ViewportCommand::Close),
-                    1 => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
+                    0 => self.tray.hide(ui.ctx(), true),
+                    1 => self.tray.hide(ui.ctx(), false),
                     _ => self.reload(),
                 }
             }
@@ -223,20 +279,47 @@ impl Launcher {
         );
         let mut field = rect.shrink2(vec2(45., 8.));
         field.max.x += 30.;
+        self.field(ui, field);
+    }
+
+    fn field(&mut self, ui: &mut Ui, field: Rect) {
+        let (font, color, hint, placeholder) = match self.theme {
+            Theme::Classic => (
+                FontId::proportional(19.),
+                LIGHT,
+                DIM,
+                "Search apps, files, and folders…",
+            ),
+            Theme::Legacy => (
+                FontId::proportional(21.),
+                legacy::INK,
+                legacy::SUB,
+                "Search apps, files, and folders…",
+            ),
+            Theme::Dev => (
+                dev::mono(18.),
+                dev::TEXT,
+                dev::MUTED,
+                "search, cmd ipconfig, or ps Get-Date",
+            ),
+        };
         let input = ui.put(
             field,
             TextEdit::singleline(&mut self.input)
                 .id(Id::new("search-field"))
                 .frame(false)
-                .font(FontId::proportional(19.))
-                .text_color(LIGHT)
+                .font(font.clone())
+                .text_color(color)
                 .desired_width(field.width())
-                .hint_text(RichText::new("Search apps, files, and folders…").color(DIM))
+                .hint_text(RichText::new(placeholder).font(font).color(hint))
                 .vertical_align(Align::Center)
-                .char_limit(256),
+                .interactive(!self.console.running()),
         );
-        input.request_focus();
+        if !self.console.running() {
+            input.request_focus();
+        }
         if input.changed() {
+            self.console.clear();
             if self.input.is_empty() {
                 self.tab = 0;
             }
@@ -274,7 +357,7 @@ impl Launcher {
                         .scope
                         .as_ref()
                         .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| "Desktop, Documents, Downloads".to_owned());
+                        .unwrap_or_else(|| format!("Local drives  {}", self.engine.drives));
                     if ui
                         .button(RichText::new("Choose folder…").color(LIGHT))
                         .on_hover_text(&scope)
@@ -287,7 +370,7 @@ impl Launcher {
                     if self.scope.is_some()
                         && ui
                             .button("Reset")
-                            .on_hover_text("Restore default folders")
+                            .on_hover_text("Search all local drives")
                             .clicked()
                     {
                         self.scope = None;
@@ -304,8 +387,22 @@ impl Launcher {
     }
 
     fn rows(&mut self, ui: &mut Ui) {
+        let (light, dim, accent, select, hover) = if self.theme == Theme::Legacy {
+            (
+                legacy::INK,
+                legacy::SUB,
+                legacy::ACCENT,
+                legacy::ACTIVE,
+                legacy::FAINT,
+            )
+        } else {
+            (LIGHT, DIM, MINT, SELECT, PANEL)
+        };
         let recent = self.input.trim().is_empty();
-        if recent && self.hits.items.is_empty() && self.message.is_none() {
+        if recent && self.hits.len() == 0 && self.message.is_none() {
+            if self.theme == Theme::Legacy {
+                self.empty_legacy(ui);
+            }
             return;
         }
         let (title, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
@@ -313,12 +410,8 @@ impl Launcher {
             "RECENTLY OPENED APPS".into()
         } else if self.busy {
             "SEARCHING…".into()
-        } else if self.hits.total > self.hits.items.len() {
-            format!(
-                "TOP {} OF {} MATCHES",
-                self.hits.items.len(),
-                self.hits.total
-            )
+        } else if self.hits.total > self.hits.len() {
+            format!("TOP {} OF {} MATCHES", self.hits.len(), self.hits.total)
         } else {
             format!(
                 "{} MATCH{}",
@@ -331,7 +424,7 @@ impl Launcher {
             Align2::LEFT_CENTER,
             summary,
             FontId::monospace(11.),
-            DIM,
+            dim,
         );
         if let Some(err) = self.message {
             ui.painter().text(
@@ -346,15 +439,11 @@ impl Launcher {
             if ui
                 .put(
                     clear,
-                    Button::new(RichText::new("Clear all").color(DIM)).frame(false),
+                    Button::new(RichText::new("Clear all").color(dim)).frame(false),
                 )
                 .clicked()
             {
-                self.history.clear();
-                self.search();
-                if self.history.save().is_err() {
-                    self.message = Some("Could not clear recent apps.");
-                }
+                self.clear_history();
                 return;
             }
         } else if let Some(path) = &self.scope {
@@ -367,11 +456,11 @@ impl Launcher {
                 Align2::RIGHT_CENTER,
                 scope.chars().take(40).collect::<String>(),
                 FontId::proportional(13.),
-                DIM,
+                dim,
             );
         }
         let height = ui.available_height();
-        if self.hits.items.is_empty() {
+        if self.hits.len() == 0 {
             if recent {
                 return;
             }
@@ -382,14 +471,18 @@ impl Launcher {
             } else {
                 "No matches. Try a shorter name or another folder."
             };
-            ui.centered_and_justified(|ui| ui.label(RichText::new(msg).size(15.).color(DIM)));
+            ui.centered_and_justified(|ui| ui.label(RichText::new(msg).size(15.).color(dim)));
+            return;
+        }
+        if recent && self.theme == Theme::Legacy {
+            self.recent_grid(ui);
             return;
         }
         let mut clicked = None;
         ScrollArea::vertical()
             .max_height(height)
             .auto_shrink([false, false])
-            .show_rows(ui, 54., self.hits.items.len(), |ui, range| {
+            .show_rows(ui, 54., self.hits.len(), |ui, range| {
                 if self.scroll {
                     // The selected row may be outside the virtualized range.
                     let y = ui.next_widget_position().y
@@ -398,7 +491,7 @@ impl Launcher {
                     ui.scroll_to_rect(rect, None);
                 }
                 for i in range {
-                    let item = &self.hits.items[i];
+                    let item = self.hits.get(i).expect("visible result");
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::click());
                     let response = response
@@ -414,19 +507,21 @@ impl Launcher {
                         p.rect_filled(
                             rect.shrink2(vec2(0., 1.)),
                             7,
-                            if selected { SELECT } else { PANEL },
+                            if selected { select } else { hover },
                         );
                     }
                     if selected {
                         p.rect_filled(
                             Rect::from_center_size(c + vec2(2., 0.), vec2(3., 24.)),
                             2,
-                            MINT,
+                            accent,
                         );
                     }
                     let center = c + vec2(30., 0.);
                     if ui.is_rect_visible(rect) {
-                        if let Some(icon) = self.icons.get(&item.path) {
+                        if let Some(icon) =
+                            self.icons.as_mut().and_then(|icons| icons.get(&item.path))
+                        {
                             p.image(
                                 icon.id(),
                                 Rect::from_center_size(center, Vec2::splat(30.)),
@@ -445,21 +540,22 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                         &item.title,
                         FontId::proportional(16.),
-                        LIGHT,
+                        light,
                     );
-                    let detail = if item.kind == Kind::App {
-                        if item
+                    let detail = if item.kind == Kind::App
+                        && item
                             .path
                             .extension()
                             .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
-                        {
-                            "Start Menu".to_owned()
-                        } else {
-                            "Windows  ·  ".to_owned()
-                                + &item.path.file_name().unwrap_or_default().to_string_lossy()
-                        }
+                    {
+                        "Start Menu".to_owned()
                     } else {
-                        let parent = item.path.parent().unwrap_or(&item.path).to_string_lossy();
+                        let parent = if item.kind == Kind::Folder {
+                            item.path.as_path()
+                        } else {
+                            item.path.parent().unwrap_or(&item.path)
+                        }
+                        .to_string_lossy();
                         let start = parent.char_indices().rev().nth(70).map(|(i, _)| i);
                         start.map_or_else(|| parent.to_string(), |i| format!("…{}", &parent[i..]))
                     };
@@ -468,7 +564,7 @@ impl Launcher {
                         Align2::LEFT_CENTER,
                         detail,
                         FontId::proportional(12.),
-                        DIM,
+                        dim,
                     );
                     let action = if selected {
                         "Open"
@@ -484,7 +580,7 @@ impl Launcher {
                         Align2::RIGHT_CENTER,
                         action,
                         FontId::proportional(13.),
-                        if selected { MINT } else { DIM },
+                        if selected { accent } else { dim },
                     );
                 }
             });
@@ -530,51 +626,175 @@ fn draw_icon(p: &Painter, center: Pos2, kind: Kind) {
     }
 }
 
-impl eframe::App for Launcher {
+pub struct View<'a>(pub &'a mut Launcher);
+impl eframe::App for View<'_> {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        self.icons.update(ctx);
+        self.0.update(ctx);
+    }
+}
+impl Launcher {
+    fn update(&mut self, ctx: &Context) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
+            self.tray.quit(ctx);
+            return;
+        }
+        self.console.poll();
+        if let Some(icons) = &mut self.icons {
+            icons.update(ctx);
+        }
         if self.engine.updated() {
-            let pending = self.pending_enter;
-            self.search();
-            self.pending_enter = pending;
+            if self.input.trim().is_empty() {
+                let recent = self.history.recent(&self.engine.index, TABS[self.tab].0);
+                if let Some(old) = self.hits.get(self.selected) {
+                    self.selected = recent
+                        .items
+                        .iter()
+                        .position(|r| r.path == old.path)
+                        .unwrap_or(0);
+                }
+                self.hits = recent;
+            } else if self.dev_command().is_none() {
+                self.engine.submit(self.query());
+            }
         }
         if let Some(results) = self.engine.results() {
+            // Keep an explicitly selected item steady as more drives come online.
+            if self.selected != 0
+                && let Some(old) = self.hits.get(self.selected)
+            {
+                self.selected = results
+                    .items
+                    .iter()
+                    .position(|r| r.path == old.path)
+                    .unwrap_or_else(|| self.selected.min(results.len().saturating_sub(1)));
+            }
             self.hits = results;
             self.busy = false;
         }
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let reveal = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let enter = key(Key::Enter) || reveal;
+        let intentional_enter = enter
+            && !ctx.input(|i| {
+                i.raw.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        Event::Key {
+                            key: Key::Enter,
+                            repeat: true,
+                            ..
+                        }
+                    )
+                })
+            });
+
+        if !self.console.running() && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::O)) {
+            self.location();
+        }
         if key(Key::F5) {
             self.reload();
         }
         if key(Key::Escape) {
-            if self.input.is_empty() && self.tab == 0 {
-                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            if self.console.running() {
+                self.console.stop();
+            } else if self.input.is_empty() && self.tab == 0 {
+                self.tray.hide(ctx, false);
             } else {
+                self.console.clear();
                 self.input.clear();
                 self.tab = 0;
                 self.search();
             }
         }
-        if key(Key::Tab) {
+        if key(Key::Tab) && self.dev_command().is_none() {
             self.change_tab((self.tab + 1) % TABS.len());
         }
-        let count = self.hits.items.len().max(1);
+        let count = self.hits.len().max(1);
+        let grid = self.theme == Theme::Legacy && self.input.is_empty();
         if key(Key::ArrowDown) {
-            self.selected = (self.selected + 1) % count;
+            self.selected = if grid && count > 5 {
+                if self.selected + 5 < count {
+                    self.selected + 5
+                } else {
+                    self.selected % 5
+                }
+            } else {
+                (self.selected + 1) % count
+            };
             self.scroll = true;
         }
         if key(Key::ArrowUp) {
-            self.selected = (self.selected + count - 1) % count;
+            self.selected = if grid && count > 5 {
+                if self.selected >= 5 {
+                    self.selected - 5
+                } else {
+                    (self.selected + 5).min(count - 1)
+                }
+            } else {
+                (self.selected + count - 1) % count
+            };
             self.scroll = true;
         }
+        if grid {
+            if key(Key::ArrowRight) {
+                self.selected = (self.selected + 1) % count;
+            }
+            if key(Key::ArrowLeft) {
+                self.selected = (self.selected + count - 1) % count;
+            }
+        }
+        if key(Key::F8) {
+            self.switch_theme(ctx, self.theme.next());
+        }
+        match self.theme {
+            Theme::Classic => self.classic_panel(ctx),
+            Theme::Legacy => self.legacy_panel(ctx),
+            Theme::Dev => self.dev_panel(ctx),
+        }
+        if let Some(theme) = self.requested.take() {
+            self.switch_theme(ctx, theme);
+        }
+        // Defer quick Enter until the current reply arrives. An edit or Esc cancels it.
+        if self.dev_command().is_some() {
+            self.pending_enter = None;
+            if intentional_enter && !reveal {
+                self.run_command();
+            }
+        } else if intentional_enter {
+            self.pending_enter = Some(reveal);
+        }
+        if self.busy {
+            return;
+        }
+        // Never carry an empty selection forward to a later drive snapshot.
+        if let Some(reveal) = self.pending_enter.take() {
+            self.open(ctx, reveal);
+        }
+        let count = self.hits.len().max(usize::from(self.message.is_some()));
+        let size = if self.dev_command().is_some() && !self.console.status.is_empty() {
+            vec2(754., 458.)
+        } else {
+            self.theme.size(self.input.trim().is_empty(), count)
+        };
+        let viewport = ctx.input(|i| (i.viewport().minimized, i.viewport().inner_rect));
+        if viewport.0 != Some(true)
+            && viewport
+                .1
+                .is_some_and(|rect| (rect.size() - size).abs().max_elem() > 1.)
+        {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        }
+    }
+}
+
+impl Launcher {
+    fn classic_panel(&mut self, ctx: &Context) {
         TopBottomPanel::bottom("keys").frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(18,0)))
             .exact_height(39.).show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("Tab   Filter      Enter   Open      Ctrl + Enter   Reveal      Esc   Clear").size(12.).color(DIM));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(if self.hotkey { "Ctrl + Alt + Space" } else { "Hotkey unavailable" }).size(12.).color(MINT));
+                        ui.label(RichText::new(if self.tray.hotkey { "Ctrl + Alt + Space" } else { "Hotkey unavailable" }).size(12.).color(MINT));
                     });
                 });
             });
@@ -590,35 +810,5 @@ impl eframe::App for Launcher {
                 self.tabs(ui);
                 self.rows(ui);
             });
-        // Defer quick Enter until the current reply arrives. An edit or Esc cancels it.
-        if enter {
-            self.pending_enter = Some(reveal);
-        }
-        if self.busy {
-            return;
-        }
-        // The app snapshot may still be loading when the user types immediately at startup.
-        if !(self.engine.scanning && self.engine.index.count == 0)
-            && let Some(reveal) = self.pending_enter.take()
-        {
-            self.open(ctx, reveal);
-        }
-        let height = if self.input.trim().is_empty() {
-            if self.hits.items.is_empty() && self.message.is_none() {
-                186.
-            } else {
-                216. + self.hits.items.len().min(6) as f32 * 54.
-            }
-        } else {
-            216. + self.hits.items.len().clamp(1, 6) as f32 * 54.
-        };
-        let viewport = ctx.input(|i| (i.viewport().minimized, i.viewport().inner_rect));
-        if viewport.0 != Some(true)
-            && viewport
-                .1
-                .is_some_and(|rect| (rect.height() - height).abs() > 1.)
-        {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(660., height)));
-        }
     }
 }
