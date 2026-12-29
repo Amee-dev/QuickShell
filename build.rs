@@ -36,7 +36,7 @@ fn logo(size: u32) -> Vec<u8> {
 }
 
 fn icon() -> Vec<u8> {
-    let sizes = [16u32, 24, 32, 48, 64, 128];
+    let sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut ico = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut images = Vec::new();
     for size in sizes {
@@ -98,6 +98,8 @@ BEGIN
   BLOCK "040904B0"
   BEGIN
    VALUE "FileDescription", "QuickShell"
+   VALUE "InternalName", "QuickShell"
+   VALUE "Comments", "Local search, application launcher and developer tools"
    VALUE "FileVersion", "{version}"
    VALUE "ProductName", "QuickShell"
    VALUE "ProductVersion", "{version}"
