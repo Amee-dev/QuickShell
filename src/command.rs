@@ -207,6 +207,7 @@ fn run(
 #[derive(Default)]
 pub struct Console {
     pub text: String,
+    pub lines: Vec<std::ops::Range<usize>>,
     pub status: String,
     pub truncated: bool,
     bytes: Vec<u8>,
@@ -224,9 +225,10 @@ impl Console {
     }
     pub fn clear(&mut self) {
         if !self.running() {
-            self.text.clear();
+            self.text = String::new();
+            self.lines = Vec::new();
             self.status.clear();
-            self.bytes.clear();
+            self.bytes = Vec::new();
             self.truncated = false;
         }
     }
@@ -273,8 +275,48 @@ impl Console {
         }
         if before != self.bytes.len() {
             self.text = decode(&self.bytes);
+            self.lines = visible_lines(&self.text);
+        }
+        if done {
+            self.bytes = Vec::new();
         }
     }
+}
+
+// Keep normal output selectable as one label. Large output uses virtual rows
+// so a short viewport never needs to lay out a quarter-million glyphs.
+fn visible_lines(text: &str) -> Vec<std::ops::Range<usize>> {
+    if text.len() <= 16384 {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    for line in text.split('\n') {
+        let end = start + line.len();
+        while end - start > 2048 {
+            let cut = text.floor_char_boundary(start + 2048);
+            rows.push(start..cut);
+            start = cut;
+        }
+        rows.push(start..end);
+        start = end + 1;
+    }
+    rows
+}
+#[test]
+fn large_output_has_bounded_utf8_rows() {
+    let line = "€".repeat(8000);
+    let text = format!("{line}\n\nend");
+    let rows = visible_lines(&text);
+    assert!(
+        rows.iter()
+            .all(|r| text.get(r.clone()).is_some() && r.len() <= 2048)
+    );
+    assert_eq!(&text[rows.last().unwrap().clone()], "end");
+    assert_eq!(
+        rows.iter().map(|r| &text[r.clone()]).collect::<String>(),
+        line + "end"
+    );
 }
 
 impl Drop for Console {

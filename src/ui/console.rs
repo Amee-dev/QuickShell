@@ -19,7 +19,7 @@ impl Launcher {
             self.message.unwrap_or_default()
         } else if idle {
             if self.engine.settings.recall {
-                "Enter to run    ↑ ↓ history"
+                "Enter to run    Up/Down history"
             } else {
                 "Enter to run"
             }
@@ -111,6 +111,26 @@ impl Launcher {
                 .font(label(13.))
                 .color(DIM),
             );
+        } else if !self.console.lines.is_empty() {
+            let font = dev::mono(14.);
+            let height = ui.fonts_mut(|f| f.row_height(&font));
+            ScrollArea::both()
+                .id_salt("large-output")
+                .auto_shrink([false, false])
+                .show_rows(ui, height, self.console.lines.len(), |ui, rows| {
+                    for i in rows {
+                        let line = &self.console.text[self.console.lines[i].clone()];
+                        ui.add(
+                            Label::new(
+                                RichText::new(if line.is_empty() { " " } else { line })
+                                    .font(font.clone())
+                                    .color(LIGHT),
+                            )
+                            .extend()
+                            .selectable(true),
+                        );
+                    }
+                });
         } else {
             ScrollArea::both()
                 .id_salt("command-output")
