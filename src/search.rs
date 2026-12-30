@@ -1507,6 +1507,83 @@ mod tests {
     }
 
     #[test]
+    fn shared_names_survive_source_removal_and_keep_independent_sizes() {
+        let mut ix = Index::default();
+        let mut pool = Builder::default();
+        let src: Arc<Path> = Arc::from(Path::new(r"C:\source"));
+        let dst: Arc<Path> = Arc::from(Path::new(r"D:\copy"));
+        let title = "日本語 shared.exe";
+        for i in 0..2048 {
+            pool.add(&mut ix, &src, &format!("seed-{i}"), Kind::File, 0);
+        }
+        let padding = "z".repeat(1024);
+        for _ in 0..48 {
+            pool.add(&mut ix, &src, &padding, Kind::File, 1);
+        }
+        pool.add(&mut ix, &src, title, Kind::App, 99);
+        pool.flush(&mut ix);
+        let snapshot = ix.clone();
+        pool.add(&mut ix, &dst, title, Kind::App, 1 << 35);
+        pool.flush(&mut ix);
+        let tail = ix.blocks.last().unwrap();
+        assert!(tail.pages.len() > 1);
+        assert_eq!(tail.name(0), title);
+        assert_eq!(ix.search(&Query::parse("*.exe size:>1gb", None)).len(), 1);
+        assert_eq!(ix.search(&Query::parse("*.exe size:=99", None)).len(), 1);
+        ix.remove_directories(|d| d == src.as_ref());
+        drop(snapshot);
+        assert_eq!(
+            ix.recent_app(&dst.join(title)).unwrap().path,
+            dst.join(title)
+        );
+        ix.add_shared(&dst, "more.txt", Kind::File, 25);
+        let found = ix.search(&Query::parse("*", None));
+        assert_eq!(found.len(), 2);
+        assert_eq!(found.get(0).unwrap().title, title);
+    }
+
+    #[test]
+    fn pooled_and_unpooled_listings_match_across_many_pages() {
+        let mut single = Index::default();
+        let mut packed = Index::default();
+        let mut builder = Builder::default();
+        for i in 0..90 {
+            let dir: Arc<Path> = Arc::from(PathBuf::from(format!(r"D:\Games\{i}")));
+            for n in 0..96 {
+                let name = format!("texture-{:03}-{}.dds", n, if n == 0 { i } else { n });
+                let size = (i as u64) << 30 | n as u64;
+                builder.add(&mut packed, &dir, &name, Kind::File, size);
+                single.add_shared(&dir, &name, Kind::File, size);
+            }
+            builder.flush(&mut packed);
+        }
+        let dir: Arc<Path> = Arc::from(Path::new(r"C:\tail"));
+        for i in 0..90 {
+            let name = format!("texture-000-{i}.dds");
+            builder.add(&mut packed, &dir, &name, Kind::File, i);
+            single.add_shared(&dir, &name, Kind::File, i);
+        }
+        builder.flush(&mut packed);
+        assert_eq!(packed.blocks.last().unwrap().pages.len(), 64);
+        for q in [
+            "*",
+            "*.dds",
+            "texture-03",
+            "drive:d size:>16gb",
+            "drive:c *.dds",
+            "* -texture-001",
+        ] {
+            let query = Query::parse(q, None);
+            let a = single.search(&query);
+            let b = packed.search(&query);
+            assert_eq!((a.total, a.len()), (b.total, b.len()));
+            for i in 0..a.len() {
+                assert_eq!(a.get(i), b.get(i));
+            }
+        }
+    }
+
+    #[test]
     fn compact_sizes_keep_exact_byte_counts() {
         assert_eq!(size_of::<Row>(), 8);
         let mut block = Block::default();
