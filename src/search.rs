@@ -20,15 +20,31 @@ pub struct Item {
     pub kind: Kind,
 }
 
-// Each block owns its leaf names in one buffer. Parent paths and their depths
-// are stored once per directory. A block never exceeds the range of a u16 ID.
-const BLOCK_SIZE: usize = 32_768;
+// Pack consecutive directory listings into bounded, immutable snapshot blocks.
+// The on-disk format still stores one listing at a time (including older, larger ones).
+const BLOCK_SIZE: usize = 2048;
+const MAX_NAMES: usize = (1 << 14) - 1;
+const INDIRECT: usize = (1 << 16) - BLOCK_SIZE;
+#[derive(Default)]
 struct Block {
     names: String,
-    dir: Arc<Path>,
-    depth: usize,
+    dirs: Vec<Directory>,
     rows: Vec<Row>,
     extras: Option<Box<Extras>>,
+}
+
+struct Directory {
+    path: Arc<Path>,
+    start: u16,
+    end: u16,
+    depth: u16,
+    has_app: bool,
+    mask: u32,
+}
+impl Directory {
+    fn range(&self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
 }
 
 #[derive(Default)]
@@ -37,19 +53,17 @@ struct Extras {
     large: Vec<u64>,
 }
 struct Row {
-    end_kind: u32,
     mask: u32,
-    // Small files store their exact byte count. The high bit selects
-    // an entry in this block's sparse table of full 64-bit lengths.
-    size: u32,
+    end_kind: u16,
+    // Reserve one possible indirect code per row, even for all-large blocks.
+    size: u16,
 }
 impl Row {
-    // 32,768 leaf names of up to 255 Windows characters fit in 30 bits.
     fn end(&self) -> usize {
-        (self.end_kind & 0x3fff_ffff) as usize
+        self.end_kind as usize & MAX_NAMES
     }
     fn kind(&self) -> Kind {
-        match self.end_kind >> 30 {
+        match self.end_kind >> 14 {
             0 => Kind::App,
             1 => Kind::Folder,
             _ => Kind::File,
@@ -75,6 +89,7 @@ fn letters(text: &str) -> u32 {
 impl Block {
     fn compact(&mut self) {
         self.names.shrink_to_fit();
+        self.dirs.shrink_to_fit();
         self.rows.shrink_to_fit();
         if let Some(extra) = &mut self.extras {
             extra.executables.shrink_to_fit();
@@ -82,31 +97,52 @@ impl Block {
         }
     }
     fn size(&self, row: &Row) -> u64 {
-        if row.size < (1 << 31) {
+        if (row.size as usize) < INDIRECT {
             row.size.into()
         } else {
-            self.extras.as_ref().expect("large file table").large[(row.size & 0x7fff_ffff) as usize]
+            self.extras.as_ref().expect("large file table").large[row.size as usize - INDIRECT]
         }
     }
-    fn push(&mut self, title: &str, kind: Kind, size: u64) {
+    fn directory(&self, i: usize) -> &Directory {
+        &self.dirs[self.dirs.partition_point(|d| d.end as usize <= i)]
+    }
+    fn push(&mut self, parent: &Arc<Path>, title: &str, kind: Kind, size: u64) {
+        debug_assert!(self.rows.len() < BLOCK_SIZE && self.names.len() + title.len() <= MAX_NAMES);
+        if self.dirs.last().is_none_or(|d| {
+            !Arc::ptr_eq(&d.path, parent) && d.path.as_os_str() != parent.as_os_str()
+        }) {
+            self.dirs.push(Directory {
+                path: parent.clone(),
+                depth: parent.components().count() as u16,
+                start: self.rows.len() as u16,
+                end: self.rows.len() as u16,
+                has_app: false,
+                mask: 0,
+            });
+        }
+        let dir = self.dirs.last_mut().unwrap();
+        let mask = letters(title);
+        dir.mask |= mask;
+        dir.end += 1;
         if kind == Kind::App {
+            dir.has_app = true;
             self.extras
                 .get_or_insert_with(Default::default)
                 .executables
                 .push(self.rows.len() as u16);
         }
-        let size = if size < 1 << 31 {
-            size as u32
+        let size = if size < INDIRECT as u64 {
+            size as u16
         } else {
             let table = &mut self.extras.get_or_insert_with(Default::default).large;
-            let id = table.len() as u32;
+            let id = (INDIRECT + table.len()) as u16;
             table.push(size);
-            (1 << 31) | id
+            id
         };
         self.names.push_str(title);
         self.rows.push(Row {
-            end_kind: self.names.len() as u32 | ((kind as u32) << 30),
-            mask: letters(title),
+            end_kind: self.names.len() as u16 | ((kind as u16) << 14),
+            mask,
             size,
         });
     }
@@ -119,7 +155,7 @@ impl Block {
         let title = self.name(i);
         Arc::new(Item {
             title: title.into(),
-            path: self.dir.join(title),
+            path: self.directory(i).path.join(title),
             kind: row.kind(),
         })
     }
@@ -186,20 +222,14 @@ impl Index {
             return;
         }
         if let Some(block) = self.blocks.last_mut().and_then(Arc::get_mut)
-            && (Arc::ptr_eq(&block.dir, parent) || block.dir.as_os_str() == parent.as_os_str())
             && block.rows.len() < BLOCK_SIZE
+            && block.names.len() + title.len() <= MAX_NAMES
         {
-            block.push(title, kind, size);
+            block.push(parent, title, kind, size);
         } else {
             self.compact_tail();
-            let mut block = Block {
-                dir: parent.clone(),
-                depth: parent.components().count(),
-                names: String::new(),
-                rows: Vec::new(),
-                extras: None,
-            };
-            block.push(title, kind, size);
+            let mut block = Block::default();
+            block.push(parent, title, kind, size);
             self.blocks.push(Arc::new(block));
         }
         self.count += 1;
@@ -210,13 +240,28 @@ impl Index {
         self.apps = other.apps;
     }
     pub fn remove_directories(&mut self, remove: impl Fn(&Path) -> bool) {
-        self.blocks.retain(|b| {
-            if remove(&b.dir) {
-                self.count -= b.rows.len();
-                false
-            } else {
-                true
+        // Only rebuild mixed blocks. Earlier snapshots may still be serving results.
+        self.blocks.retain_mut(|b| {
+            let Some(first) = b.dirs.iter().position(|d| remove(&d.path)) else {
+                return true;
+            };
+            let mut kept = Block::default();
+            for (n, d) in b.dirs.iter().enumerate() {
+                if n == first || (n > first && remove(&d.path)) {
+                    self.count -= d.range().len();
+                    continue;
+                }
+                for i in d.range() {
+                    let row = &b.rows[i];
+                    kept.push(&d.path, b.name(i), row.kind(), b.size(row));
+                }
             }
+            if kept.rows.is_empty() {
+                return false;
+            }
+            kept.compact();
+            *b = Arc::new(kept);
+            true
         });
     }
 
@@ -232,7 +277,7 @@ impl Index {
             };
             for &id in &extra.executables {
                 let i = id as usize;
-                if block.name(i) == name && block.dir.as_ref() == parent {
+                if block.name(i) == name && block.directory(i).path.as_ref() == parent {
                     return Some(block.item(i));
                 }
             }
@@ -327,6 +372,10 @@ impl Index {
         } else {
             0
         };
+        let all_names = suffix == Some("")
+            && query.kind.is_none()
+            && query.ext.is_none()
+            && query.size.is_none();
         let mut lower = String::new();
         for block in &self.blocks {
             if query.kind == Some(Kind::App)
@@ -337,95 +386,112 @@ impl Index {
             {
                 continue;
             }
-            if !query.in_scope(&block.dir) {
+            if cancelled() {
+                return None;
+            }
+            // Whole blocks are already ordered. Reference them directly for "*" and
+            // drive/folder listings. Mixed-scope boundary blocks still use the regular filters.
+            if all_names && block.dirs.iter().all(|d| query.in_scope(&d.path)) {
+                result.groups.push(Matches {
+                    start: result.total,
+                    block: block.clone(),
+                    ids: None,
+                });
+                result.total += block.rows.len();
                 continue;
             }
             let mut ids = Vec::new();
-            for (i, row) in block.rows.iter().enumerate() {
-                if i % 4096 == 0 && cancelled() {
-                    return None;
-                }
-                if row.mask & required != required {
-                    continue;
-                }
-                if let Some(kind) = query.kind
-                    && kind != row.kind()
-                    && !(kind == Kind::File && row.kind() == Kind::App)
+            for directory in &block.dirs {
+                if (query.kind == Some(Kind::App) && !directory.has_app)
+                    || directory.mask & required != required
+                    || !query.in_scope(&directory.path)
                 {
                     continue;
                 }
-                if let Some((op, bytes)) = query.size
-                    && (row.kind() == Kind::Folder || !compare(block.size(row), op, bytes))
-                {
-                    continue;
-                }
-                let name = block.name(i);
-                if let Some(ext) = &query.ext
-                    && (row.kind() == Kind::Folder
-                        || !name
-                            .rsplit_once('.')
-                            .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext)))
-                {
-                    continue;
-                }
-                if let Some(suffix) = suffix
-                    && (suffix.is_empty() || name.is_ascii())
-                {
-                    if name
-                        .as_bytes()
-                        .get(name.len().saturating_sub(suffix.len())..)
-                        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
-                    {
-                        result.total += 1;
-                        ids.push(i as u16);
+                for (offset, row) in block.rows[directory.range()].iter().enumerate() {
+                    let i = directory.start as usize + offset;
+                    if row.mask & required != required {
+                        continue;
                     }
-                    continue;
-                }
-                if name.is_ascii() {
-                    lower.clear();
-                    lower.push_str(name);
-                    lower.make_ascii_lowercase();
-                } else {
-                    lower = name.to_lowercase();
-                }
-                let Some(q) = query.quality(&lower, row.kind() == Kind::App) else {
-                    continue;
-                };
-                result.total += 1;
-                if pattern {
-                    ids.push(i as u16);
-                    continue;
-                }
-                let (dir, depth) = (block.dir.as_ref(), block.depth);
-                let candidate = Ranked {
-                    key: (
-                        q,
-                        row.kind() != Kind::App,
-                        if row.kind() == Kind::App && !query.ranks.is_empty() {
-                            query.rank(&dir.join(name))
-                        } else {
-                            0
-                        },
-                        name.len(),
-                        depth + 1,
-                        name,
-                        dir,
-                    ),
-                    source: Source::Entry(block, i),
-                };
-                if best.len() < 50 {
-                    best.push(candidate);
-                } else if let Some(mut worst) = best.peek_mut()
-                    && candidate < *worst
-                {
-                    *worst = candidate;
+                    if let Some(kind) = query.kind
+                        && kind != row.kind()
+                        && !(kind == Kind::File && row.kind() == Kind::App)
+                    {
+                        continue;
+                    }
+                    if let Some((op, bytes)) = query.size
+                        && (row.kind() == Kind::Folder || !compare(block.size(row), op, bytes))
+                    {
+                        continue;
+                    }
+                    let name = block.name(i);
+                    if let Some(ext) = &query.ext
+                        && (row.kind() == Kind::Folder
+                            || !name
+                                .rsplit_once('.')
+                                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext)))
+                    {
+                        continue;
+                    }
+                    if let Some(suffix) = suffix
+                        && (suffix.is_empty() || name.is_ascii())
+                    {
+                        if name
+                            .as_bytes()
+                            .get(name.len().saturating_sub(suffix.len())..)
+                            .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+                        {
+                            result.total += 1;
+                            ids.push(i as u16);
+                        }
+                        continue;
+                    }
+                    if name.is_ascii() {
+                        lower.clear();
+                        lower.push_str(name);
+                        lower.make_ascii_lowercase();
+                    } else {
+                        lower = name.to_lowercase();
+                    }
+                    let Some(q) = query.quality(&lower, row.kind() == Kind::App) else {
+                        continue;
+                    };
+                    result.total += 1;
+                    if pattern {
+                        ids.push(i as u16);
+                        continue;
+                    }
+                    let (dir, depth) = (directory.path.as_ref(), directory.depth as usize);
+                    let candidate = Ranked {
+                        key: (
+                            q,
+                            row.kind() != Kind::App,
+                            if row.kind() == Kind::App && !query.ranks.is_empty() {
+                                query.rank(&dir.join(name))
+                            } else {
+                                0
+                            },
+                            name.len(),
+                            depth + 1,
+                            name,
+                            dir,
+                        ),
+                        source: Source::Entry(block, i),
+                    };
+                    if best.len() < 50 {
+                        best.push(candidate);
+                    } else if let Some(mut worst) = best.peek_mut()
+                        && candidate < *worst
+                    {
+                        *worst = candidate;
+                    }
                 }
             }
             if !ids.is_empty() {
                 result.groups.push(Matches {
                     start: result.total - ids.len(),
                     block: block.clone(),
-                    ids,
+                    ids: Some(ids),
                 });
             }
         }
@@ -444,7 +510,8 @@ impl Index {
 struct Matches {
     start: usize,
     block: Arc<Block>,
-    ids: Vec<u16>,
+    // None means the complete block in its natural order.
+    ids: Option<Vec<u16>>,
 }
 
 #[derive(Default)]
@@ -474,15 +541,26 @@ impl Results {
         }
         let parent = path.parent()?;
         let name = path.file_name()?.to_str()?;
-        self.groups
-            .iter()
-            .filter(|g| g.block.dir.as_ref() == parent)
-            .find_map(|g| {
-                g.ids
-                    .iter()
-                    .position(|&n| g.block.name(n as usize) == name)
-                    .map(|i| g.start + i)
-            })
+        self.groups.iter().find_map(|g| {
+            for d in &g.block.dirs {
+                if d.path.as_ref() != parent {
+                    continue;
+                }
+                if let Some(ids) = &g.ids {
+                    let start = ids.partition_point(|&id| id < d.start);
+                    if let Some(i) = ids[start..]
+                        .iter()
+                        .take_while(|&&id| id < d.end)
+                        .position(|&n| g.block.name(n as usize) == name)
+                    {
+                        return Some(g.start + start + i);
+                    }
+                } else if let Some(i) = d.range().find(|&i| g.block.name(i) == name) {
+                    return Some(g.start + i);
+                }
+            }
+            None
+        })
     }
     pub fn get(&self, i: usize) -> Option<Arc<Item>> {
         if i < self.items.len() {
@@ -490,7 +568,13 @@ impl Results {
         }
         let end = self.groups.partition_point(|g| g.start <= i);
         let group = self.groups.get(end.checked_sub(1)?)?;
-        Some(group.block.item(*group.ids.get(i - group.start)? as usize))
+        let offset = i - group.start;
+        let row = match &group.ids {
+            Some(ids) => *ids.get(offset)? as usize,
+            None if offset < group.block.rows.len() => offset,
+            None => return None,
+        };
+        Some(group.block.item(row))
     }
 }
 
@@ -966,6 +1050,7 @@ mod tests {
         let hits = ix.search(&Query::parse("*", None));
         assert_eq!(hits.items.len(), 1);
         assert_eq!(hits.len(), BLOCK_SIZE + 11);
+        assert!(hits.groups.iter().all(|g| g.ids.is_none()));
         for i in [1, BLOCK_SIZE, BLOCK_SIZE + 1, hits.len() - 1] {
             assert_eq!(hits.get(i).unwrap().title, format!("{}.pdf", i - 1));
         }
@@ -1008,13 +1093,13 @@ mod tests {
         );
         let ix = catalog.index;
         let mut shared = 0;
-        for b in &ix.blocks {
-            let (key, _) = catalog.visited.get_key_value(b.dir.as_ref()).unwrap();
-            assert!(Arc::ptr_eq(&b.dir, key));
+        for b in ix.blocks.iter().flat_map(|b| &b.dirs) {
+            let (key, _) = catalog.visited.get_key_value(b.path.as_ref()).unwrap();
+            assert!(Arc::ptr_eq(&b.path, key));
             shared += key.as_os_str().len();
         }
         println!(
-            "Shared {} directory blocks, {:.2} MiB of repeated path bytes avoided",
+            "{} packed blocks, {:.2} MiB of shared path references",
             ix.blocks.len(),
             shared as f64 / 1048576.
         );
@@ -1027,10 +1112,15 @@ mod tests {
                     + b.extras.as_ref().map_or(0, |e| {
                         size_of::<Extras>() + e.executables.capacity() * 2 + e.large.capacity() * 8
                     })
-                    + b.dir.as_os_str().len()
+                    + b.dirs.capacity() * size_of::<Directory>()
                     + size_of::<Block>()
             })
-            .sum::<usize>();
+            .sum::<usize>()
+            + catalog
+                .visited
+                .keys()
+                .map(|p| p.as_os_str().len())
+                .sum::<usize>();
         println!(
             "{} indexed, {} skipped in {:?}, first sample {:?}, block capacity {:.2} MiB",
             ix.count,
@@ -1086,18 +1176,85 @@ mod tests {
     }
 
     #[test]
+    fn mixed_blocks_keep_snapshots_and_duplicate_names_independent() {
+        let mut ix = Index::default();
+        let dirs = [
+            Path::new(r"C:\first"),
+            Path::new(r"D:\middle"),
+            Path::new(r"D:\last"),
+        ];
+        for (i, dir) in dirs.iter().enumerate() {
+            ix.add_sized(dir, "same.exe", Kind::App, (i as u64 + 1) << 32);
+            ix.add_entry(dir, "notes.txt", Kind::File);
+        }
+        assert_eq!(ix.blocks.len(), 1);
+        let q = Query::parse("*.exe", None);
+        let drive = ix.search(&Query::parse("drive:d", None));
+        assert_eq!(drive.len(), 4);
+        assert_eq!(drive.get(0).unwrap().path, dirs[1].join("same.exe"));
+        let snapshot = ix.search(&q);
+        ix.remove_directories(|d| d == dirs[1]);
+        let hits = ix.search(&q);
+        assert_eq!(ix.count, 4);
+        assert_eq!(hits.len(), 2);
+        for (i, d) in dirs.iter().enumerate() {
+            let path = d.join("same.exe");
+            assert_eq!(snapshot.get(i).unwrap().path, path);
+            assert_eq!(snapshot.position(&path), Some(i));
+            assert_eq!(ix.recent_app(&path).is_some(), i != 1);
+        }
+        assert_eq!(hits.position(&dirs[2].join("same.exe")), Some(1));
+        let large = ix.search(&Query::parse("drive:d *.exe size:>9gb", None));
+        assert_eq!(large.get(0).unwrap().path, dirs[2].join("same.exe"));
+        ix.remove_directories(|_| true);
+        assert_eq!(ix.count, 0);
+        assert_eq!(hits.get(1).unwrap().path, dirs[2].join("same.exe"));
+    }
+
+    #[test]
+    fn packed_blocks_split_on_utf8_bytes_and_full_indirect_table() {
+        let mut ix = Index::default();
+        let dir = Path::new(r"D:\test");
+        for i in 0..BLOCK_SIZE {
+            ix.add_sized(dir, &format!("{i}"), Kind::File, u64::MAX - i as u64);
+        }
+        let b = &ix.blocks[0];
+        assert_eq!(b.rows.len(), BLOCK_SIZE);
+        assert_eq!(b.rows.last().unwrap().size, u16::MAX);
+        assert_eq!(
+            b.size(b.rows.last().unwrap()),
+            u64::MAX - (BLOCK_SIZE - 1) as u64
+        );
+        let title = "\u{96ea}".repeat(250) + ".txt";
+        for _ in 0..50 {
+            ix.add_entry(dir, &title, Kind::File);
+        }
+        let hits = ix.search(&Query::parse("*.txt", None));
+        assert_eq!(hits.len(), 50);
+        assert!(ix.blocks.len() >= 4);
+        for i in 0..50 {
+            assert_eq!(hits.get(i).unwrap().title, title);
+        }
+    }
+
+    #[test]
     fn compact_sizes_keep_exact_byte_counts() {
-        assert_eq!(size_of::<Row>(), 12);
-        let mut block = Block {
-            dir: Arc::from(Path::new("")),
-            depth: 0,
-            names: String::new(),
-            rows: Vec::new(),
-            extras: None,
-        };
-        let sizes = [0, 1, (1 << 31) - 1, 1 << 31, 55, 1 << 32, u64::MAX];
+        assert_eq!(size_of::<Row>(), 8);
+        let mut block = Block::default();
+        let dir = Arc::from(Path::new(""));
+        let sizes = [
+            0,
+            1,
+            INDIRECT as u64 - 1,
+            INDIRECT as u64,
+            (1 << 31) - 1,
+            1 << 31,
+            55,
+            1 << 32,
+            u64::MAX,
+        ];
         for n in sizes {
-            block.push("file", Kind::File, n);
+            block.push(&dir, "file", Kind::File, n);
         }
         for (r, n) in block.rows.iter().zip(sizes) {
             assert_eq!(block.size(r), n);

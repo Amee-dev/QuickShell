@@ -92,15 +92,19 @@ pub fn save(file: &Path, roots: &[PathBuf], c: &Catalog, cancel: &AtomicBool) ->
         put(&mut w, &path.to_string_lossy())?;
         w.write_all(&stamp.to_le_bytes())?;
     }
-    w.write_all(&(c.index.blocks.len() as u32).to_le_bytes())?;
+    let listings: usize = c.index.blocks.iter().map(|b| b.dirs.len()).sum();
+    w.write_all(&(listings as u32).to_le_bytes())?;
     for b in &c.index.blocks {
         check(!cancel.load(Ordering::Relaxed))?;
-        put(&mut w, &b.dir.to_string_lossy())?;
-        w.write_all(&(b.rows.len() as u32).to_le_bytes())?;
-        for (i, row) in b.rows.iter().enumerate() {
-            put(&mut w, b.name(i))?;
-            w.write_all(&[row.kind() as u8])?;
-            w.write_all(&b.size(row).to_le_bytes())?;
+        for d in &b.dirs {
+            put(&mut w, &d.path.to_string_lossy())?;
+            w.write_all(&(d.range().len() as u32).to_le_bytes())?;
+            for i in d.range() {
+                let row = &b.rows[i];
+                put(&mut w, b.name(i))?;
+                w.write_all(&[row.kind() as u8])?;
+                w.write_all(&b.size(row).to_le_bytes())?;
+            }
         }
     }
     w.0.write_all(&w.1.to_le_bytes())?;
@@ -132,7 +136,7 @@ pub fn load(
     check(text(&buf)? == key(roots, &c.exclusions))?;
     let dirs = count(&mut r)?;
     check(dirs <= 500_000)?;
-    let mut visited: HashMap<Arc<Path>, u64> = HashMap::new();
+    let mut visited: HashMap<Arc<Path>, u64> = HashMap::with_capacity(dirs);
     for _ in 0..dirs {
         string(&mut r, &mut buf)?;
         let dir = PathBuf::from(text(&buf)?);
@@ -157,7 +161,7 @@ pub fn load(
             .get_key_value(dir.as_path())
             .ok_or(io::ErrorKind::InvalidData)?;
         let n = count(&mut r)?;
-        check(n <= BLOCK_SIZE && ix.count + n <= MAX_ROWS)?;
+        check(n <= 32_768 && ix.count + n <= MAX_ROWS)?;
         for _ in 0..n {
             string(&mut r, &mut buf)?;
             let s = text(&buf)?;
@@ -199,6 +203,9 @@ fn cache_round_trip_and_corruption_rejection() {
     let cancel = AtomicBool::new(false);
     c.visited.insert(roots[0].clone().into(), 1);
     c.index.add_sized(&roots[0], "test.exe", Kind::App, 5000);
+    let nested = roots[0].join("nested");
+    c.visited.insert(nested.clone().into(), 2);
+    c.index.add_sized(&nested, "big.bin", Kind::File, 1 << 36);
     save(&tmp, &roots, &c, &cancel).unwrap();
     let mut restored = Catalog::default();
     load(&tmp, &roots, &mut restored, &cancel).unwrap();
@@ -209,6 +216,10 @@ fn cache_round_trip_and_corruption_rejection() {
             .total,
         1
     );
+    let large = restored
+        .index
+        .search(&Query::parse("*.bin size:>32gb", None));
+    assert_eq!(large.get(0).unwrap().path, nested.join("big.bin"));
     let mut bytes = fs::read(&tmp).unwrap();
     let n = bytes.len();
     bytes[n - 10] ^= 1;
