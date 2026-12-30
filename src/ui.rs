@@ -3,6 +3,7 @@ mod dev;
 mod extras;
 mod help;
 mod legacy;
+mod palette;
 mod theme;
 use crate::{
     command::{self, Console, Shell},
@@ -64,6 +65,7 @@ pub struct Launcher {
     engine: Engine,
     scope: Option<PathBuf>,
     input: String,
+    highlight_term: String,
     tab: usize,
     hits: Results,
     selected: usize,
@@ -75,6 +77,7 @@ pub struct Launcher {
     pub tray: crate::tray::Tray,
     pub theme: Theme,
     requested: Option<Theme>,
+    palette: Option<palette::Palette>,
     prefs: Option<extras::Preferences>,
     help: Option<help::Guide>,
     preview: Option<extras::Preview>,
@@ -105,6 +108,7 @@ impl Launcher {
             tray,
             theme,
             requested: None,
+            palette: None,
             prefs: None,
             help: None,
             preview: None,
@@ -114,6 +118,7 @@ impl Launcher {
             cursor: None,
             draft: String::new(),
             input: String::new(),
+            highlight_term: String::new(),
             tab: 0,
             hits: Results::default(),
             selected: 0,
@@ -165,6 +170,7 @@ impl Launcher {
 
     fn query(&self) -> Query {
         let mut q = Query::parse(&self.input, TABS[self.tab].0);
+        q.browse = windows::browse_path(&self.input);
         if self.engine.settings.learn {
             q.ranks = self.history.ranks.clone();
         }
@@ -213,14 +219,37 @@ impl Launcher {
         } else {
             self.query()
         };
-        self.busy = !q.text.is_empty();
+        self.highlight_term = q
+            .browse
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or(&q.text)
+            .split(['*', '?', ' '])
+            .max_by_key(|s| s.len())
+            .unwrap_or_default()
+            .to_lowercase();
+        if q.browse
+            .as_ref()
+            .is_some_and(|p| p.as_os_str().as_encoded_bytes().ends_with(b"\\"))
+        {
+            self.highlight_term.clear();
+        }
+        let alias = self.alias().filter(|_| !q.text.is_empty());
+        self.busy = !q.text.is_empty() && alias.is_none();
         self.pending_enter = None;
         self.hits = if self.input.trim().is_empty() {
-            self.history.recent(&self.engine.index, q.kind)
+            self.home()
+        } else if let Some(item) = alias {
+            Results::recent(vec![item])
         } else {
             Results::default()
         };
-        self.engine.submit(q);
+        self.engine.submit(if !self.busy && !q.text.is_empty() {
+            Query::parse("", None)
+        } else {
+            q
+        });
         self.selected = 0;
         self.scroll = true;
         self.message = None;
@@ -507,6 +536,54 @@ impl Launcher {
             self.accent().gamma_multiply(0.17)
         }
     }
+    fn paint_title(
+        &self,
+        p: &Painter,
+        at: Pos2,
+        title: &str,
+        font: FontId,
+        color: Color32,
+    ) -> Rect {
+        let term = &self.highlight_term;
+        if !term.is_empty() {
+            let lower = title.to_lowercase();
+            if let Some(pos) = lower.find(term) {
+                let end = pos + term.len();
+                if lower.len() == title.len()
+                    && title.is_char_boundary(pos)
+                    && title.is_char_boundary(end)
+                {
+                    let mut job = text::LayoutJob::default();
+                    for (part, tint) in [
+                        (&title[..pos], color),
+                        (&title[pos..end], self.accent()),
+                        (&title[end..], color),
+                    ] {
+                        job.append(part, 0., TextFormat::simple(font.clone(), tint));
+                    }
+                    let galley = p.layout_job(job);
+                    let rect = Align2::LEFT_CENTER.anchor_size(at, galley.size());
+                    p.galley(rect.min, galley, color);
+                    return rect;
+                }
+            }
+        }
+        p.text(at, Align2::LEFT_CENTER, title, font, color)
+    }
+    fn has_pins(&self) -> bool {
+        self.engine.settings.links.iter().any(|l| l.pinned)
+    }
+    fn is_grid(&self) -> bool {
+        self.theme == Theme::Legacy && self.input.trim().is_empty() && !self.has_pins()
+    }
+    fn row_height(&self) -> f32 {
+        match (self.theme, self.engine.settings.compact) {
+            (Theme::Dev, true) => 24.,
+            (Theme::Dev, false) => 31.,
+            (_, true) => 42.,
+            _ => 54.,
+        }
+    }
     fn rows(&mut self, ui: &mut Ui) {
         if self.shell_command().is_some() {
             self.command_output(ui);
@@ -535,8 +612,14 @@ impl Launcher {
             return;
         }
         let (title, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
-        let summary = if recent {
-            "RECENTLY OPENED APPS".into()
+        let summary = if self.hits.suggested {
+            "DID YOU MEAN?".into()
+        } else if recent {
+            if self.has_pins() {
+                "PINNED & RECENT".into()
+            } else {
+                "RECENTLY OPENED APPS".into()
+            }
         } else if self.busy {
             "SEARCHING…".into()
         } else if self.hits.total > self.hits.len() {
@@ -568,7 +651,7 @@ impl Launcher {
             if ui
                 .put(
                     clear,
-                    Button::new(RichText::new("Clear all").color(dim)).frame(false),
+                    Button::new(RichText::new("Clear recent").color(dim)).frame(false),
                 )
                 .clicked()
             {
@@ -603,28 +686,35 @@ impl Launcher {
             ui.centered_and_justified(|ui| ui.label(RichText::new(msg).size(15.).color(dim)));
             return;
         }
-        if recent && self.theme == Theme::Legacy {
+        if self.is_grid() {
             self.recent_grid(ui);
             return;
         }
+        let row_h = self.row_height();
         let mut clicked = None;
         ScrollArea::vertical()
             .max_height(height)
             .auto_shrink([false, false])
-            .show_rows(ui, 54., self.hits.len(), |ui, range| {
+            .show_rows(ui, row_h, self.hits.len(), |ui, range| {
                 if self.scroll {
                     // The selected row may be outside the virtualized range.
                     let y = ui.next_widget_position().y
-                        + (self.selected as f32 - range.start as f32) * 54.;
-                    let rect = Rect::from_min_size(pos2(ui.min_rect().left(), y), vec2(1., 54.));
+                        + (self.selected as f32 - range.start as f32) * row_h;
+                    let rect = Rect::from_min_size(pos2(ui.min_rect().left(), y), vec2(1., row_h));
                     ui.scroll_to_rect(rect, None);
                 }
                 for i in range {
                     let item = self.hits.get(i).expect("visible result");
                     let (rect, response) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                     let response = path_tip(response, &item);
-                    extras::actions(&response, recent, item.clone(), &mut self.action);
+                    extras::actions(
+                        &response,
+                        recent,
+                        &self.engine.settings,
+                        item.clone(),
+                        &mut self.action,
+                    );
                     let selected = i == self.selected;
                     if response.clicked() {
                         clicked = Some(i);
@@ -663,9 +753,9 @@ impl Launcher {
                     let mut clip = rect;
                     clip.max.x -= 86.;
                     let text = p.with_clip_rect(clip.intersect(p.clip_rect()));
-                    text.text(
+                    self.paint_title(
+                        &text,
                         c + vec2(59., -9.),
-                        Align2::LEFT_CENTER,
                         &item.title,
                         FontId::proportional(16.),
                         light,
@@ -693,7 +783,16 @@ impl Launcher {
                         FontId::proportional(12.),
                         dim,
                     );
-                    let action = if selected {
+                    let action = if recent
+                        && self
+                            .engine
+                            .settings
+                            .links
+                            .iter()
+                            .any(|l| l.pinned && l.item.path == item.path)
+                    {
+                        "Pinned"
+                    } else if selected {
                         "Open"
                     } else {
                         match item.kind {
@@ -755,6 +854,9 @@ fn draw_icon(p: &Painter, center: Pos2, kind: Kind) {
 
 impl Launcher {
     pub fn update(&mut self, ctx: &Context) {
+        if self.capture_hotkey(ctx) {
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Q)) {
             self.tray.quit(ctx);
             return;
@@ -768,9 +870,10 @@ impl Launcher {
         }
         // Hold the current target while a context menu is open.
         let popup = Popup::is_any_open(ctx);
+        let mut suggestion_arrived = false;
         if !popup && self.engine.updated() {
             if self.input.trim().is_empty() {
-                let recent = self.history.recent(&self.engine.index, TABS[self.tab].0);
+                let recent = self.home();
                 if let Some(old) = self.hits.get(self.selected) {
                     self.selected = recent
                         .items
@@ -779,7 +882,10 @@ impl Launcher {
                         .unwrap_or(0);
                 }
                 self.hits = recent;
-            } else if self.shell_command().is_none() && self.answer.is_none() {
+            } else if self.shell_command().is_none()
+                && self.answer.is_none()
+                && self.alias().is_none()
+            {
                 self.engine.submit(self.query());
             }
         }
@@ -791,6 +897,10 @@ impl Launcher {
                 self.selected = results
                     .position(&old.path)
                     .unwrap_or_else(|| self.selected.min(results.len().saturating_sub(1)));
+            }
+            if results.suggested {
+                suggestion_arrived = !self.hits.suggested;
+                self.pending_enter = None;
             }
             self.hits = results;
             self.busy = false;
@@ -808,6 +918,23 @@ impl Launcher {
             self.guide(ctx);
             return;
         }
+        if !popup
+            && self.preview.is_none()
+            && self.prefs.is_none()
+            && !self.console.running()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::K))
+        {
+            self.pending_enter = None;
+            self.palette = if self.palette.is_some() {
+                None
+            } else {
+                Some(Default::default())
+            };
+        }
+        if self.palette.is_some() {
+            self.palette_panel(ctx);
+            return;
+        }
         if self.preview.is_none()
             && self.prefs.is_none()
             && !self.console.running()
@@ -818,6 +945,22 @@ impl Launcher {
         if self.prefs.is_some() || self.preview.is_some() {
             self.detail_panel(ctx);
             return;
+        }
+        if !popup && !self.console.running() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowRight))
+                && let Some(item) = self.hits.get(self.selected)
+                && item.kind == Kind::Folder
+            {
+                self.browse_folder(ctx, &item.path);
+                return;
+            }
+            if ctx.input_mut(|i| i.consume_key(Modifiers::ALT, Key::ArrowLeft))
+                && let Some(path) = windows::browse_path(&self.input)
+                && let Some(parent) = path.parent()
+            {
+                self.browse_folder(ctx, parent);
+                return;
+            }
         }
         if !popup
             && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::P))
@@ -835,7 +978,8 @@ impl Launcher {
         let key = |k| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         let reveal = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter));
         let enter = key(Key::Enter) || reveal;
-        let intentional_enter = !popup
+        let intentional_enter = !suggestion_arrived
+            && !popup
             && enter
             && !ctx.input(|i| {
                 i.raw.events.iter().any(|event| {
@@ -882,8 +1026,10 @@ impl Launcher {
         let count = self.hits.len().max(1);
         if !popup && count > 1 && self.shell_command().is_none() {
             let step = match self.theme {
+                Theme::Dev if self.engine.settings.compact => 12,
                 Theme::Dev => 9,
-                Theme::Legacy if self.input.is_empty() => 5,
+                Theme::Legacy if self.is_grid() => 5,
+                _ if self.engine.settings.compact => 8,
                 _ => 6,
             };
             if key(Key::PageDown) {
@@ -895,7 +1041,7 @@ impl Launcher {
                 self.scroll = true;
             }
         }
-        let grid = self.theme == Theme::Legacy && self.input.is_empty();
+        let grid = self.is_grid();
         let up = key(Key::ArrowUp);
         let down = key(Key::ArrowDown);
         let history = self.engine.settings.commands
@@ -980,7 +1126,11 @@ impl Launcher {
         if popup && !Popup::is_any_open(ctx) {
             ctx.request_repaint();
         }
-        if self.help.is_some() || self.prefs.is_some() || self.preview.is_some() {
+        if self.palette.is_some()
+            || self.help.is_some()
+            || self.prefs.is_some()
+            || self.preview.is_some()
+        {
             ctx.request_repaint();
             return;
         }
@@ -1009,7 +1159,20 @@ impl Launcher {
         let size = if self.shell_command().is_some() && !self.console.status.is_empty() {
             vec2(self.theme.size(false, 1).x, 458.)
         } else {
-            self.theme.size(self.input.trim().is_empty(), count)
+            let home = self.input.trim().is_empty() && !self.has_pins();
+            let mut size = self.theme.size(home, count);
+            if self.engine.settings.compact
+                && !self.is_grid()
+                && !(home && count == 0 && self.theme == Theme::Classic)
+            {
+                let (base, min, max) = match self.theme {
+                    Theme::Dev => (174., 3, 12),
+                    Theme::Classic => (216., 1, 8),
+                    Theme::Legacy => (134., 3, 8),
+                };
+                size.y = base + self.row_height() * count.clamp(min, max) as f32;
+            }
+            size
         };
         let viewport = ctx.input(|i| (i.viewport().minimized, i.viewport().inner_rect));
         if viewport.0 != Some(true)
@@ -1045,9 +1208,9 @@ impl Launcher {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(if self.tray.hotkey {
-                                extras::KEYS[self.engine.settings.shortcut]
+                                extras::shortcut_name(self.engine.settings.shortcut)
                             } else {
-                                "Hotkey unavailable"
+                                "Hotkey unavailable".to_owned()
                             })
                             .size(12.)
                             .color(self.accent()),
@@ -1075,6 +1238,42 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pins_aliases_and_compact_layout_across_themes() {
+        let mut app = Launcher::new(Theme::Classic, crate::tray::Tray::detached());
+        app.engine.settings = Default::default();
+        app.history = Default::default();
+        let item = std::sync::Arc::new(crate::search::Item {
+            kind: Kind::Folder,
+            title: "Games".into(),
+            path: r"D:\Games".into(),
+        });
+        app.engine.settings.links.push(crate::settings::Link {
+            item: item.clone(),
+            alias: "gm".into(),
+            pinned: true,
+        });
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        for theme in [Theme::Classic, Theme::Dev, Theme::Legacy] {
+            app.theme = theme;
+            app.engine.settings.compact = true;
+            app.input.clear();
+            app.search();
+            assert_eq!(app.hits.get(0).unwrap(), item);
+            assert!(!app.is_grid());
+            assert!(app.row_height() < if theme == Theme::Dev { 31. } else { 54. });
+            app.input = "GM".into();
+            app.search();
+            assert!(!app.busy);
+            assert_eq!(app.hits.get(0).unwrap(), item);
+            let _ = ctx.run(RawInput::default(), |ctx| app.update(ctx));
+            app.change_tab(1);
+            assert!(app.alias().is_none());
+            app.change_tab(0);
+        }
+    }
 
     #[test]
     fn path_shortening_keeps_drive_and_unicode_suffix() {
@@ -1109,7 +1308,7 @@ mod tests {
             (app.prefs.is_some(), app.help.is_some(), app.tab)
         };
         assert_eq!(frame(Key::Comma, Modifiers::CTRL), (true, false, 0));
-        for _ in 0..5 {
+        for _ in 0..7 {
             assert_eq!(frame(Key::ArrowRight, Modifiers::NONE), (true, false, 0));
         }
         assert_eq!(frame(Key::F1, Modifiers::NONE), (true, true, 0));

@@ -86,7 +86,13 @@ impl Launcher {
                 .interact(rect, Id::new(("recent", i)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(&item.title);
-            extras::actions(&row, true, item.clone(), &mut self.action);
+            extras::actions(
+                &row,
+                true,
+                &self.engine.settings,
+                item.clone(),
+                &mut self.action,
+            );
             if row.clicked() {
                 clicked = Some(i);
             }

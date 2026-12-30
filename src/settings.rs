@@ -1,4 +1,35 @@
-use std::{fs, io, path::PathBuf};
+use crate::search::{Item, Kind};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub item: Arc<Item>,
+    pub alias: String,
+    pub pinned: bool,
+}
+pub fn valid_alias(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        && !matches!(
+            s.to_ascii_lowercase().as_str(),
+            "cmd" | "ps" | "powershell" | "uuid"
+        )
+}
+pub fn valid_hotkey(n: usize) -> bool {
+    n <= 2
+        || ((1..=7).contains(&(n >> 8))
+            && n >> 8 != 4
+            && ((n as u8).is_ascii_uppercase()
+                || (n as u8).is_ascii_digit()
+                || n as u8 == 32
+                || (112..=122).contains(&(n as u8))))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub live: bool,
@@ -11,6 +42,9 @@ pub struct Settings {
     pub scale: u32,
     pub idle: u32,
     pub shortcut: usize,
+    pub compact: bool,
+    pub rgb: [u8; 3],
+    pub links: Vec<Link>,
     pub ignored: String,
     pub exclusions: Vec<PathBuf>,
 }
@@ -27,6 +61,9 @@ impl Default for Settings {
             scale: 100,
             idle: 30,
             shortcut: 0,
+            compact: false,
+            rgb: [106, 231, 193],
+            links: Vec::new(),
             ignored: String::new(),
             exclusions: Vec::new(),
         }
@@ -37,10 +74,35 @@ impl Settings {
         crate::data::path("quickshell-settings.txt")
     }
     pub fn load() -> Self {
-        let text = Self::path()
-            .and_then(fs::read_to_string)
-            .unwrap_or_default();
-        Self::parse(&text)
+        Self::path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+    fn load_from(path: &Path) -> Self {
+        let read = |p: &Path| fs::read_to_string(p).ok().filter(|t| Self::valid(t));
+        if let Some(text) = read(path) {
+            let backup = path.with_extension("bak");
+            if !backup.exists() {
+                let _ = replace(&backup, &text);
+            }
+            return Self::parse(&text);
+        }
+        if let Some(text) = read(&path.with_extension("bak")) {
+            let _ = replace(path, &text);
+            return Self::parse(&text);
+        }
+        Self::default()
+    }
+    fn valid(text: &str) -> bool {
+        if let Some(rest) = text.strip_prefix("qs5=") {
+            let Some((tag, body)) = rest.split_once('\n') else {
+                return false;
+            };
+            return tag.parse::<u64>().ok() == Some(checksum(body));
+        }
+        text.lines()
+            .any(|l| matches!(l, "live=true" | "live=false"))
+            && text.lines().any(|l| l.starts_with("scale="))
     }
     fn parse(text: &str) -> Self {
         let mut s = Self::default();
@@ -56,8 +118,47 @@ impl Settings {
                 "commands" => s.commands = v != "false",
                 "recall" => s.recall = v != "false",
                 "scale" => s.scale = v.parse::<u32>().unwrap_or(100).clamp(90, 125),
-                "accent" => s.accent = v.parse::<usize>().unwrap_or(0).min(5),
-                "shortcut" => s.shortcut = v.parse::<usize>().unwrap_or(0).min(2),
+                "accent" => s.accent = v.parse::<usize>().unwrap_or(0).min(6),
+                "shortcut" => {
+                    s.shortcut = v
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&n| valid_hotkey(n))
+                        .unwrap_or(2)
+                }
+                "compact" => s.compact = v == "true",
+                "rgb" => {
+                    if let Ok(n) = u32::from_str_radix(v, 16) {
+                        s.rgb = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+                    }
+                }
+                "link" if s.links.len() < 64 => {
+                    let parts: Vec<_> = v.splitn(5, '\t').collect();
+                    if let [kind, pin, alias, title, path] = parts.as_slice() {
+                        let path = PathBuf::from(path);
+                        if !path.is_absolute()
+                            || title.is_empty()
+                            || (!alias.is_empty() && !valid_alias(alias))
+                        {
+                            continue;
+                        }
+                        let kind = match *kind {
+                            "0" => Kind::App,
+                            "1" => Kind::Folder,
+                            "2" => Kind::File,
+                            _ => continue,
+                        };
+                        s.links.push(Link {
+                            item: Arc::new(Item {
+                                title: title.to_string(),
+                                path,
+                                kind,
+                            }),
+                            pinned: *pin == "1",
+                            alias: alias.to_string(),
+                        });
+                    }
+                }
                 "idle" => s.idle = v.parse::<u32>().unwrap_or(30).min(600),
                 "ignore" => {
                     s.ignored = v
@@ -87,18 +188,74 @@ impl Settings {
         text.push_str(&format!("hide_on_open={}\n", self.hide_on_open));
         text.push_str(&format!("commands={}\n", self.commands));
         text.push_str(&format!("shortcut={}\n", self.shortcut));
+        let [r, g, b] = self.rgb;
+        text.push_str(&format!(
+            "compact={}\nrgb={r:02X}{g:02X}{b:02X}\n",
+            self.compact
+        ));
+        for l in &self.links {
+            text.push_str(&format!(
+                "link={}\t{}\t{}\t{}\t{}\n",
+                l.item.kind as u8,
+                l.pinned as u8,
+                l.alias,
+                l.item.title,
+                l.item.path.display()
+            ));
+        }
         for p in &self.exclusions {
             text.push_str(&format!("exclude={}\n", p.display()));
         }
-        text
+        format!("qs5={}\n{text}", checksum(&text))
     }
     pub fn save(&self) -> io::Result<()> {
-        let text = self.encode();
-        let path = Self::path()?;
-        let tmp = path.with_extension("tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(tmp, path)
+        self.save_to(&Self::path()?)
     }
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        let text = self.encode();
+        replace(path, &text)?;
+        // Keep a mirror of the latest choices, including disabled commands.
+        let _ = replace(&path.with_extension("bak"), &text);
+        Ok(())
+    }
+}
+fn checksum(text: &str) -> u64 {
+    text.bytes()
+        .fold(1u64, |h, b| (h ^ u64::from(b)).wrapping_mul(1099511628211))
+}
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, path)
+}
+#[test]
+fn recover_saved_preferences() {
+    let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("prefs-{}.txt", std::process::id()));
+    let mut s = Settings {
+        shortcut: 0x351,
+        commands: false,
+        compact: true,
+        accent: 6,
+        rgb: [42, 77, 91],
+        ..Default::default()
+    };
+    s.links.push(Link {
+        item: Arc::new(Item {
+            kind: Kind::Folder,
+            title: "games".into(),
+            path: r"D:\My Games".into(),
+        }),
+        pinned: true,
+        alias: "gm".into(),
+    });
+    s.save_to(&p).unwrap();
+    fs::write(&p, "qs5=bad\ncommands=true").unwrap();
+    assert_eq!(Settings::load_from(&p), s);
+    assert_eq!(fs::read_to_string(&p).unwrap(), s.encode());
+    fs::remove_file(p.with_extension("bak")).unwrap();
+    fs::remove_file(p).unwrap();
 }
 
 #[test]
@@ -107,7 +264,7 @@ fn preferences_are_bounded_and_accept_paths_with_spaces() {
         "live=false\nshortcut=9\nscale=300\nidle=999999\naccent=9\nignore=d:\nexclude=D:\\My Games\nexclude=../other",
     );
     assert!(!s.live);
-    assert_eq!((s.shortcut, s.scale, s.idle, s.accent), (2, 125, 600, 5));
+    assert_eq!((s.shortcut, s.scale, s.idle, s.accent), (2, 125, 600, 6));
     assert_eq!(s.ignored, "D");
     assert_eq!(s.exclusions, vec![PathBuf::from(r"D:\My Games")]);
 }

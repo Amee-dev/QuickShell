@@ -13,13 +13,20 @@ const COLORS: [Color32; 6] = [
 ];
 pub(super) struct Preferences {
     draft: Settings,
+    recording: bool,
+    focus_alias: bool,
+    hex: String,
     theme: Theme,
-    tab: usize,
+    pub(super) tab: usize,
     error: Option<&'static str>,
     drives: Vec<char>,
     cache_path: Option<String>,
 }
 pub(super) enum Action {
+    Pin,
+    Alias,
+    Browse,
+    Terminal(bool),
     Copy,
     Forget,
     Reveal,
@@ -110,20 +117,36 @@ fn text_type(path: &Path) -> bool {
 pub(super) fn actions(
     response: &Response,
     recent: bool,
+    settings: &Settings,
     item: Arc<Item>,
     dest: &mut Option<(Action, Arc<Item>)>,
 ) {
     response.context_menu(|ui| {
         ui.spacing_mut().item_spacing.y = 3.;
         ui.set_min_width(164.);
+        let pinned = settings
+            .links
+            .iter()
+            .any(|l| l.pinned && l.item.path == item.path);
         for (label, action) in [
+            (if pinned { "Unpin" } else { "Pin to home" }, Action::Pin),
+            ("Edit alias…", Action::Alias),
+            ("Browse folder", Action::Browse),
             ("Preview     F3", Action::Preview),
             ("Copy path    Ctrl+Shift+P", Action::Copy),
             ("Show in Explorer", Action::Reveal),
+            ("Open CMD here", Action::Terminal(false)),
+            ("Open PowerShell here", Action::Terminal(true)),
             ("Run as administrator", Action::Admin),
             ("Forget this app", Action::Forget),
         ] {
-            if matches!(action, Action::Forget) && !recent {
+            if matches!(action, Action::Browse) && item.kind != Kind::Folder {
+                continue;
+            }
+            if matches!(action, Action::Terminal(_)) && !settings.commands {
+                continue;
+            }
+            if matches!(action, Action::Forget) && (!recent || pinned || item.kind != Kind::App) {
                 continue;
             }
             if matches!(action, Action::Admin)
@@ -142,8 +165,16 @@ pub(super) fn actions(
         }
     });
 }
-fn accent_for(theme: Theme, index: usize) -> Color32 {
-    match index {
+fn accent_for(theme: Theme, s: &Settings) -> Color32 {
+    match s.accent {
+        6 => {
+            // Keep accent text legible against each dark layout.
+            let [r, g, b] = s.rgb.map(f32::from);
+            let luminance = 0.213 * r + 0.715 * g + 0.072 * b;
+            let lift = ((135. - luminance) / (255. - luminance).max(1.)).clamp(0., 1.);
+            let channel = |c: f32| (c + (255. - c) * lift).round() as u8;
+            Color32::from_rgb(channel(r), channel(g), channel(b))
+        }
         0 => match theme {
             Theme::Classic => MINT,
             Theme::Dev => dev::GREEN,
@@ -201,7 +232,188 @@ pub(super) fn sidebar(
         });
 }
 
+pub(super) fn shortcut_name(slot: usize) -> String {
+    if let Some(s) = KEYS.get(slot) {
+        return s.to_string();
+    }
+    let mut label = String::new();
+    for (flag, name) in [(2, "Ctrl"), (1, "Alt"), (4, "Shift")] {
+        if slot >> 8 & flag != 0 {
+            label.push_str(name);
+            label.push_str(" + ");
+        }
+    }
+    match slot as u8 {
+        32 => label.push_str("Space"),
+        n @ 112..=122 => label.push_str(&format!("F{}", n - 111)),
+        c => label.push(c as char),
+    }
+    label
+}
+
+fn recorded(key: Key, m: Modifiers) -> Option<usize> {
+    let mods = usize::from(m.alt) | usize::from(m.ctrl) << 1 | usize::from(m.shift) << 2;
+    let name = key.name();
+    let vk = match key {
+        Key::Space => 32,
+        _ if name.len() == 1 => name.as_bytes()[0].to_ascii_uppercase() as usize,
+        _ => 111 + name.strip_prefix('F')?.parse::<usize>().ok()?,
+    };
+    let slot = mods << 8 | vk;
+    (mods & 3 != 0 && crate::settings::valid_hotkey(slot)).then_some(match slot {
+        0x320 => 0,
+        0x120 => 1,
+        0x620 => 2,
+        _ => slot,
+    })
+}
+fn diagnostics(ui: &mut Ui, ix: &crate::search::Index, scanning: bool, accent: Color32) {
+    section(ui, "Index diagnostics", accent);
+    if scanning {
+        note(ui, "Indexing…");
+        return;
+    }
+    let source = if ix.restored {
+        "Cache + verification"
+    } else {
+        "Full scan"
+    };
+    ui.label(format!(
+        "{source}   ·   {} ms   ·   {} entries",
+        ix.elapsed_ms, ix.count
+    ));
+    ui.horizontal_wrapped(|ui| {
+        for (i, n) in ix.drive_counts().into_iter().enumerate() {
+            if n > 0 {
+                ui.label(
+                    RichText::new(format!("{}:  {n}", (b'A' + i as u8) as char))
+                        .monospace()
+                        .color(accent),
+                );
+            }
+        }
+    });
+    if ix.restored {
+        note(
+            ui,
+            "Skipped paths from previous sessions are not cached. Press F5 in the launcher for a fresh report.",
+        );
+    }
+    ui.label(format!(
+        "{} skipped this session (first 16 shown)",
+        ix.skipped
+    ));
+    for issue in &ix.issues {
+        ui.add(
+            Label::new(RichText::new(issue.as_ref()).color(DIM))
+                .wrap()
+                .selectable(true),
+        );
+    }
+}
+
 impl Preferences {
+    fn reset_page(&mut self) {
+        let defaults = Settings::default();
+        let s = &mut self.draft;
+        self.error = None;
+        self.recording = false;
+        match self.tab {
+            0 => {
+                s.learn = defaults.learn;
+                s.hide_on_open = defaults.hide_on_open;
+                s.exclusions.clear();
+                s.ignored.clear();
+            }
+            1 => {
+                s.live = defaults.live;
+                s.cache = defaults.cache;
+                s.idle = defaults.idle;
+            }
+            2 => {
+                s.accent = 0;
+                s.scale = 100;
+                s.rgb = defaults.rgb;
+                s.compact = false;
+                self.theme = Theme::default();
+            }
+            3 => s.shortcut = 0,
+            4 => {
+                s.commands = defaults.commands;
+                s.recall = defaults.recall;
+            }
+            _ => {}
+        }
+    }
+    fn links_page(&mut self, ui: &mut Ui, accent: Color32) {
+        section(ui, "Pinned items & aliases", accent);
+        note(
+            ui,
+            "Right-click a result to add it here. Type an alias and press Enter to open its target. Pins appear above recent apps.",
+        );
+        if self.draft.links.is_empty() {
+            note(ui, "No saved items yet.");
+        }
+        let mut remove = None;
+        for (i, l) in self.draft.links.iter_mut().enumerate() {
+            ui.push_id(i, |ui| {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut l.pinned, "Pin");
+                    ui.add(Label::new(RichText::new(&l.item.title).strong()).truncate());
+                });
+                ui.add(
+                    Label::new(
+                        RichText::new(l.item.path.display().to_string())
+                            .small()
+                            .color(DIM),
+                    )
+                    .truncate(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Alias");
+                    let field = ui.add(
+                        TextEdit::singleline(&mut l.alias)
+                            .hint_text("Optional")
+                            .char_limit(32)
+                            .desired_width(170.),
+                    );
+                    if i == 0 && self.focus_alias {
+                        field.request_focus();
+                        self.focus_alias = false;
+                    }
+                    if ui.button("Remove").clicked() {
+                        remove = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = remove {
+            self.draft.links.remove(i);
+        }
+    }
+    fn validate_links(&self) -> Option<&'static str> {
+        let mut pins = 0;
+        for (i, l) in self.draft.links.iter().enumerate() {
+            pins += usize::from(l.pinned);
+            if pins > 10 {
+                return Some("Pin up to 10 items.");
+            }
+            if !l.alias.is_empty() {
+                if !crate::settings::valid_alias(&l.alias) {
+                    return Some("Use a name like games or vs-code.");
+                }
+                if self.draft.links[..i]
+                    .iter()
+                    .any(|v| v.alias.eq_ignore_ascii_case(&l.alias))
+                {
+                    return Some("Alias already in use.");
+                }
+            }
+        }
+        None
+    }
+
     fn search_page(&mut self, ui: &mut Ui, accent: Color32) {
         let s = &mut self.draft;
         section(ui, "Local drives", accent);
@@ -320,6 +532,36 @@ impl Preferences {
                 );
             }
         });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut s.accent, 6, "Custom");
+            if ui.color_edit_button_srgb(&mut s.rgb).changed() {
+                s.accent = 6;
+                self.hex.clear();
+            }
+            let [r, g, b] = s.rgb;
+            let id = ui.id().with("hex");
+            if !ui.memory(|m| m.has_focus(id)) {
+                self.hex = format!("#{r:02X}{g:02X}{b:02X}");
+            }
+            let edit = ui.add(
+                TextEdit::singleline(&mut self.hex)
+                    .id(id)
+                    .desired_width(84.)
+                    .char_limit(7),
+            );
+            let v = self.hex.trim_start_matches('#');
+            if edit.changed()
+                && v.len() == 6
+                && let Ok(n) = u32::from_str_radix(v, 16)
+            {
+                s.rgb = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
+                s.accent = 6;
+            }
+        });
+        if s.accent == 6 && accent_for(self.theme, s).to_array()[..3] != s.rgb {
+            note(ui, "Dark accent lifted for readability.");
+        }
+        ui.checkbox(&mut s.compact, "Compact result rows");
         section(ui, "Interface scale", accent);
         ui.horizontal(|ui| {
             for n in [90, 100, 110, 125] {
@@ -327,7 +569,7 @@ impl Preferences {
             }
         });
         ui.add_space(6.);
-        let color = accent_for(self.theme, s.accent);
+        let color = accent_for(self.theme, s);
         let (sample, font, fill) = match self.theme {
             Theme::Dev => ("$  notepad", dev::mono(16.), Color32::from_rgb(10, 14, 16)),
             Theme::Classic => ("Search    Notepad", FontId::proportional(16.), PANEL),
@@ -358,10 +600,32 @@ impl Preferences {
             }
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            if ui
+                .button(if self.recording {
+                    "Cancel recording"
+                } else {
+                    "Record shortcut"
+                })
+                .clicked()
+            {
+                self.recording = !self.recording;
+                self.error = None;
+            }
+            if self.recording {
+                note(
+                    ui,
+                    "Press Ctrl or Alt with a letter, digit, Space or F1–F11.",
+                );
+            } else if s.shortcut > 2 {
+                ui.colored_label(accent, shortcut_name(s.shortcut));
+            }
+        });
         Grid::new("shortcut-list")
-            .spacing([28., 7.])
+            .spacing([28., 2.])
             .show(ui, |ui| {
                 for (keys, action) in [
+                    ("Ctrl + K", "Quick actions"),
                     ("Ctrl + ,", "Settings"),
                     ("F1", "Help"),
                     ("F3", "Preview"),
@@ -381,11 +645,40 @@ impl Preferences {
 }
 impl Launcher {
     pub(super) fn accent(&self) -> Color32 {
-        accent_for(self.theme, self.engine.settings.accent)
+        accent_for(self.theme, &self.engine.settings)
     }
     pub(super) fn perform(&mut self, ctx: &Context) {
         if let Some((action, item)) = self.action.take() {
             match action {
+                Action::Pin => self.toggle_pin(item),
+                Action::Alias => {
+                    self.preferences();
+                    let p = self.prefs.as_mut().unwrap();
+                    p.tab = 5;
+                    p.focus_alias = true;
+                    let links = &mut p.draft.links;
+                    if let Some(i) = links.iter().position(|l| l.item.path == item.path) {
+                        let l = links.remove(i);
+                        links.insert(0, l);
+                    } else if links.len() < 64 {
+                        links.insert(
+                            0,
+                            crate::settings::Link {
+                                item,
+                                alias: String::new(),
+                                pinned: false,
+                            },
+                        );
+                    } else {
+                        p.error = Some("Remove a saved item first.");
+                    }
+                }
+                Action::Browse => self.browse_folder(ctx, &item.path),
+                Action::Terminal(ps) => {
+                    if self.engine.settings.commands && windows::terminal(&item.path, ps).is_err() {
+                        self.message = Some("Cannot open terminal here.");
+                    }
+                }
                 Action::Copy => self.copy_result(ctx, item.path.display().to_string()),
                 Action::Forget => {
                     self.history.forget(&item);
@@ -436,6 +729,9 @@ impl Launcher {
             .collect();
         self.prefs = Some(Preferences {
             draft: self.engine.settings.clone(),
+            recording: false,
+            focus_alias: false,
+            hex: String::new(),
             theme: self.theme,
             tab: 0,
             error: None,
@@ -444,8 +740,43 @@ impl Launcher {
         });
         self.pending_enter = None;
     }
+    pub(super) fn capture_hotkey(&mut self, ctx: &Context) -> bool {
+        let Some(p) = self.prefs.as_mut().filter(|p| p.recording) else {
+            return false;
+        };
+        let pressed = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, m)) = pressed {
+            if key != Key::Escape {
+                if let Some(n) = recorded(key, m) {
+                    p.draft.shortcut = n;
+                    p.error = None;
+                } else {
+                    p.error = Some("Use Ctrl or Alt with a key.");
+                }
+            }
+            p.recording = false;
+            ctx.request_repaint();
+            return true;
+        }
+        false
+    }
     pub(super) fn detail_panel(&mut self, ctx: &Context) {
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if close && Popup::is_any_open(ctx) {
+            Popup::close_all(ctx);
+            close = false;
+        }
         let accent = self.accent();
         let desired = vec2(710., 472.);
         if (ctx.content_rect().size() - desired).length() > 1. {
@@ -513,18 +844,23 @@ impl Launcher {
             "Appearance",
             "Shortcuts",
             "Commands",
+            "Pins & aliases",
+            "Diagnostics",
         ];
         let step = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
-        if step(Key::ArrowRight) {
+        let navigate = !ctx.wants_keyboard_input() && !Popup::is_any_open(ctx);
+        if navigate && !pref.recording && step(Key::ArrowRight) {
             pref.tab = (pref.tab + 1) % pages.len();
         }
-        if step(Key::ArrowLeft) {
+        if navigate && !pref.recording && step(Key::ArrowLeft) {
             pref.tab = (pref.tab + pages.len() - 1) % pages.len();
         }
         sidebar(ctx, "settings-nav", "Settings", |ui| {
             for (i, title) in pages.iter().enumerate() {
                 if nav_button(ui, title, pref.tab == i, accent) {
                     pref.tab = i;
+                    pref.recording = false;
+                    pref.error = None;
                 }
             }
             ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
@@ -550,6 +886,10 @@ impl Launcher {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
+                    if pref.error.is_none() && pref.tab < 5 && ui.button("Reset section").clicked()
+                    {
+                        pref.reset_page();
+                    }
                     if let Some(error) = pref.error {
                         ui.colored_label(Color32::LIGHT_RED, error);
                     } else if dirty(pref) {
@@ -603,6 +943,8 @@ impl Launcher {
                             1 => pref.memory_page(ui, accent),
                             2 => pref.appearance_page(ui, accent),
                             3 => pref.shortcuts_page(ui, accent),
+                            5=>pref.links_page(ui,accent),
+                            6=>diagnostics(ui,&self.engine.index,self.engine.scanning,accent),
                             _ => {
                                 let s = &mut pref.draft;
                                 section(ui, "Local shells", accent);
@@ -625,11 +967,36 @@ impl Launcher {
                         }
                     });
             });
+        if pref.error.is_some()
+            && ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        Event::Text(_)
+                            | Event::Key {
+                                key: Key::Backspace,
+                                ..
+                            }
+                    )
+                })
+            })
+        {
+            pref.error = None;
+        }
+        if save && let Some(error) = pref.validate_links() {
+            pref.error = Some(error);
+            pref.tab = 5;
+            return;
+        }
         if save && !dirty(pref) {
             close = true;
             save = false;
         }
         if save && let Some(mut prefs) = self.prefs.take() {
+            prefs
+                .draft
+                .links
+                .retain(|l| l.pinned || !l.alias.is_empty());
             let old = &self.engine.settings;
             let s = &prefs.draft;
             let change_key = s.shortcut != old.shortcut;
@@ -690,5 +1057,35 @@ impl Launcher {
             self.prefs = None;
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hotkey_encoding_and_reset_are_scoped() {
+        assert_eq!(
+            recorded(Key::Space, Modifiers::CTRL | Modifiers::ALT),
+            Some(0)
+        );
+        assert_eq!(recorded(Key::A, Modifiers::NONE), None);
+        assert_eq!(recorded(Key::F12, Modifiers::ALT), None);
+        assert_eq!(
+            shortcut_name(recorded(Key::J, Modifiers::CTRL | Modifiers::SHIFT).unwrap()),
+            "Ctrl + Shift + J"
+        );
+        let mut app = Launcher::new(Theme::Dev, crate::tray::Tray::detached());
+        app.preferences();
+        let p = app.prefs.as_mut().unwrap();
+        p.tab = 2;
+        p.draft.compact = true;
+        p.draft.shortcut = 1;
+        p.draft.commands = false;
+        p.reset_page();
+        assert!(!p.draft.compact && !p.draft.commands && p.draft.shortcut == 1);
+        p.draft.rgb = [0; 3];
+        p.draft.accent = 6;
+        assert!(accent_for(Theme::Classic, &p.draft).r() >= 130);
     }
 }

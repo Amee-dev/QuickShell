@@ -149,6 +149,17 @@ impl Launcher {
                 self.preferences();
                 ui.close();
             }
+            if ui
+                .add_enabled(
+                    !self.console.running(),
+                    Button::new("Quick actions    Ctrl+K"),
+                )
+                .clicked()
+            {
+                self.palette = Some(Default::default());
+                self.pending_enter = None;
+                ui.close();
+            }
             ui.separator();
             if ui.button("Help      F1").clicked() {
                 self.help = Some(Default::default());

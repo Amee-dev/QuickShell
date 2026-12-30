@@ -20,7 +20,7 @@ const TOPICS: &[Topic] = &[
         entries: &[
             (
                 "notepad",
-                "Use Up and Down to select, then Enter to open. The empty field lists up to ten apps you opened here.",
+                "Use Up and Down to select, then Enter to open. Pins appear above recent apps. Swapped letters like notpead can suggest an installed app when there are no matches.",
             ),
             (
                 "drive:d ext:pdf",
@@ -29,6 +29,18 @@ const TOPICS: &[Topic] = &[
             (
                 "*.rs",
                 "A star matches any sequence and ? matches one character. Patterns list every match. Ordinary text shows the best 50.",
+            ),
+            (
+                "*.pdf -invoice",
+                "Exclude filenames containing invoice. Add another minus term to exclude more names.",
+            ),
+            (
+                r"%USERPROFILE%\",
+                "End a local path with a backslash to browse its direct children. Alt+Right enters the selected folder and Alt+Left goes up. Enter opens in Windows.",
+            ),
+            (
+                "Pins & aliases",
+                "Right-click a result to pin it or give it a short name. Save the alias in Settings, then type that exact name to use it.",
             ),
             (
                 "appdata",
@@ -51,6 +63,10 @@ const TOPICS: &[Topic] = &[
             (
                 "ps Get-Date",
                 "Use ps or powershell followed by a space. Each run starts a new non-interactive shell with your Windows permissions.",
+            ),
+            (
+                "Open terminal here",
+                "Right-click a folder or file and choose CMD or PowerShell to open a separate terminal in that directory. Disabling shell commands also hides these actions.",
             ),
             (
                 "Working folder",
@@ -81,6 +97,10 @@ const TOPICS: &[Topic] = &[
             (
                 "Enter  ·  Ctrl+Enter",
                 "Open the selected result or reveal it in Explorer. Enter copies calculator answers and executes explicit shell input.",
+            ),
+            (
+                "Ctrl+K",
+                "Filter quick actions, move with the arrow keys and press Enter. Esc returns to your search.",
             ),
             ("Ctrl+Shift+P", "Copy the selected result’s full path."),
             (
@@ -120,7 +140,7 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Appearance",
-                "Pick a layout, accent and interface scale in Settings. Ctrl+S saves. Esc discards unsaved edits.",
+                "Pick a layout, custom colour, compact rows and scale. Very dark accents are lightened for readability. Ctrl+S saves. Esc discards unsaved edits.",
             ),
         ],
     },
@@ -145,8 +165,12 @@ const TOPICS: &[Topic] = &[
                 "Launch counts break ties between similarly relevant apps. Right-click a recent app to forget its entry and count. Clear all resets the list.",
             ),
             (
+                "Diagnostics",
+                "View drive counts, scan duration and skipped paths in Settings. F5 starts a new scan. Reset section changes only that section until you save.",
+            ),
+            (
                 "Tray",
-                "Right-click the tray icon to toggle Start at sign-in or quit. Set the global shortcut in the Shortcuts tab.",
+                "Right-click the tray icon to toggle Start at sign-in or quit. Record a combination using Ctrl or Alt and a letter, number, Space or F1 to F11 under Shortcuts.",
             ),
         ],
     },
@@ -188,9 +212,9 @@ impl Launcher {
             ui.add_space(8.);
             ui.label(RichText::new("Show launcher").size(12.).color(DIM));
             ui.label(if self.tray.hotkey {
-                extras::KEYS[self.engine.settings.shortcut]
+                extras::shortcut_name(self.engine.settings.shortcut)
             } else {
-                "Shortcut unavailable"
+                "Shortcut unavailable".to_owned()
             });
         });
         CentralPanel::default()
@@ -221,6 +245,8 @@ impl Launcher {
                                 "notepad"
                                     | "drive:d ext:pdf"
                                     | "*.rs"
+                                    | "*.pdf -invoice"
+                                    | r"%USERPROFILE%\"
                                     | "appdata"
                                     | "cmd ipconfig"
                                     | "ps Get-Date"

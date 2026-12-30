@@ -162,6 +162,7 @@ impl Tray {
             return false;
         }
         let (mods, key) = match slot {
+            n if n > 2 && crate::settings::valid_hotkey(n) => ((n >> 8) as u32, (n & 255) as u16),
             1 => (MOD_ALT, VK_SPACE),
             2 => (MOD_CONTROL | MOD_SHIFT, VK_SPACE),
             _ => (MOD_CONTROL | MOD_ALT, VK_SPACE),

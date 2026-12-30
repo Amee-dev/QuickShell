@@ -205,8 +205,12 @@ impl Launcher {
         let n = self.hits.len();
         let caption = if self.busy || (self.engine.scanning && !recent && n == 0) {
             "scanning...".to_owned()
+        } else if self.hits.suggested {
+            "did you mean?".into()
         } else if recent {
-            if self.tab > 1 {
+            if self.has_pins() {
+                format!("pinned + recent ({n})")
+            } else if self.tab > 1 {
                 "type a file or folder name".to_owned()
             } else {
                 format!("recent apps ({n})")
@@ -257,24 +261,31 @@ impl Launcher {
             }
             return;
         }
+        let row_h = self.row_height();
         let mut clicked = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(ui, 31., n, |ui, range| {
+            .show_rows(ui, row_h, n, |ui, range| {
                 if self.scroll {
                     let y = ui.next_widget_position().y
-                        + (self.selected as f32 - range.start as f32) * 31.;
+                        + (self.selected as f32 - range.start as f32) * row_h;
                     ui.scroll_to_rect(
-                        Rect::from_min_size(pos2(ui.min_rect().left(), y), vec2(1., 31.)),
+                        Rect::from_min_size(pos2(ui.min_rect().left(), y), vec2(1., row_h)),
                         None,
                     );
                 }
                 for i in range {
                     let item = self.hits.get(i).expect("visible result");
                     let (r, row) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                     let row = path_tip(row, &item);
-                    extras::actions(&row, recent, item.clone(), &mut self.action);
+                    extras::actions(
+                        &row,
+                        recent,
+                        &self.engine.settings,
+                        item.clone(),
+                        &mut self.action,
+                    );
                     if row.clicked() {
                         clicked = Some(i);
                     }
@@ -300,7 +311,20 @@ impl Launcher {
                     p.text(
                         c + vec2(5., 0.),
                         Align2::LEFT_CENTER,
-                        if selected { ">" } else { " " },
+                        if recent
+                            && self
+                                .engine
+                                .settings
+                                .links
+                                .iter()
+                                .any(|l| l.pinned && l.item.path == item.path)
+                        {
+                            "*"
+                        } else if selected {
+                            ">"
+                        } else {
+                            " "
+                        },
                         mono(15.),
                         self.accent(),
                     );
@@ -330,12 +354,16 @@ impl Launcher {
                     }
                     let mut clip = r;
                     clip.max.x -= 35.;
-                    let title = p.with_clip_rect(clip.intersect(p.clip_rect())).text(
+                    let title = self.paint_title(
+                        &p.with_clip_rect(clip.intersect(p.clip_rect())),
                         c + vec2(158., 0.),
-                        Align2::LEFT_CENTER,
                         &item.title,
                         mono(14.),
-                        if selected { self.accent() } else { TEXT },
+                        if selected && recent {
+                            self.accent()
+                        } else {
+                            TEXT
+                        },
                     );
                     let path = if item.kind == Kind::Folder {
                         item.path.as_path()
