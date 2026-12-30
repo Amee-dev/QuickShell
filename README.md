@@ -16,6 +16,14 @@ Press **Ctrl + Q** to quit QuickShell, then replace `QuickShell.exe` in the same
 
 If you’re upgrading from v0.3.0, QuickShell moves your preferences and recent apps into `Data` on first use. Existing files in `Data` take precedence.
 
+## Quick actions, pins and aliases
+
+Press **Ctrl + K** and type part of an action name, such as `refresh` or `preview`. Choose an action with the arrow keys and press **Enter**. **Esc** returns to your search.
+
+Right-click a result and choose **Pin to home** to keep it above recent apps. To open a folder by name, choose **Edit alias**, enter a name such as `docs` and press **Ctrl + S**. Type the exact alias in the launcher and press **Enter**. Aliases ignore capitalization and respect the active result filter.
+
+Manage up to 64 saved items in **Settings → Pins & aliases**, including up to 10 pins. Aliases must start with an English letter and can contain up to 32 letters, digits, underscores or hyphens. The names `cmd`, `ps`, `powershell` and `uuid` are reserved.
+
 ## Search
 
 | Query | Result |
@@ -24,6 +32,7 @@ If you’re upgrading from v0.3.0, QuickShell moves your preferences and recent 
 | `*` | List all indexed entries in the current search scope |
 | `in:reports` | List entries whose parent folder path contains “reports” |
 | `*.pdf` | List indexed PDFs |
+| `*.pdf -invoice -draft` | Exclude PDFs with “invoice” or “draft” in the filename |
 | `in:reports *.pdf` | Find PDFs with “reports” anywhere in the parent folder path |
 | `drive:d ext:pdf size:>1mb` | Find PDFs larger than 1 MiB on drive D |
 | `report ext:csv` | Find CSV files with “report” in the name |
@@ -34,7 +43,15 @@ Use `in:` with a case-insensitive path fragment. For example, `in:reports/2026` 
 
 Combine `in:`, `drive:`, `ext:` and `size:` in any order. Size comparisons accept `<`, `>` and `=`. Units use powers of 1024.
 
+If a search finds no matches, QuickShell can suggest an installed app for a pair of reversed letters, such as `notpead` for Notepad.
+
 Press **F3** to see file details and preview up to 12 KiB of supported text or source files. PDFs and images show details only. Select **Copy path** in the preview to copy the full path. Right-click a result to copy its path or reveal it in Explorer. Executables also offer **Run as administrator**.
+
+### Browse a folder
+
+Type a local path with a trailing backslash, such as `%USERPROFILE%\`, to list its immediate contents. You can also right-click a folder and select **Browse folder**. **Alt + Right** enters the selected folder, **Alt + Left** goes up one level and **Enter** opens the selection in Windows.
+
+Right-click a file or folder and choose **Open CMD here** or **Open PowerShell here** to start a separate terminal in that folder or the file’s parent directory. Disabling commands hides both actions.
 
 ## Shortcuts
 
@@ -47,6 +64,8 @@ Press **F3** to see file details and preview up to 12 KiB of supported text or s
 | Ctrl + Shift + P | Copy the selected path |
 | Ctrl + Enter | Show the result in Explorer |
 | Ctrl + O | Search one folder or restore the default locations |
+| Ctrl + K | Open Quick actions |
+| Alt + Right / Alt + Left | Enter a folder or go up one level |
 | Ctrl + , | Open Settings |
 | Ctrl + S | Save changes in Settings |
 | ← / → | Switch sections in Settings or topics in Help |
@@ -59,19 +78,21 @@ Press **F3** to see file details and preview up to 12 KiB of supported text or s
 
 ## Settings
 
-Press **Ctrl + ,** to open Settings. Select a section in the sidebar or use the left and right arrow keys. Press **Ctrl + S** to save or **Esc** to leave without saving. Select **Undo changes** to revert edits without closing Settings.
+Press **Ctrl + ,** to open Settings. Select a section in the sidebar or use the left and right arrow keys. Press **Ctrl + S** to save or **Esc** to leave without saving. Select **Undo changes** to revert edits without closing Settings. Where available, **Reset section** restores defaults for that section only. Save to apply the reset.
 
 - **Search** lets you choose drives, exclude folders and use local launch counts to rank equally relevant apps. Turn off **Hide QuickShell after opening a result** to keep the launcher open.
 - **Index & memory** controls live file updates, local caching and when QuickShell releases the index after you hide the launcher. Choose immediately, 30 seconds, 2 minutes or 10 minutes.
-- **Appearance** lets you preview a layout and accent color and set the interface scale to 90%, 100%, 110% or 125%.
-- **Shortcuts** lets you change the global shortcut and review common keyboard controls.
+- **Appearance** lets you choose a layout, set a custom accent color, enable compact rows and adjust the interface scale from 90% to 125%.
+- **Shortcuts** lets you record a global shortcut. Combine Ctrl or Alt with a letter, digit, Space or F1 through F11. You can include Shift.
 - **Commands** lets you disable CMD and PowerShell or turn off command history. **Clear history now** takes effect immediately, even if you leave without saving.
+- **Pins & aliases** lets you edit saved names and choose which items appear on the home screen.
+- **Diagnostics** shows scan duration, entry counts by drive and up to 16 skipped paths from the current session. Press **F5** in the launcher for a fresh scan.
 
 Press **F1** to open Help from Settings. Press **Esc** to return to your edits.
 
 ## Layouts and commands
 
-Press **F8** to switch layouts. Legacy shows recent apps in a grid. Classic uses a compact list. Dev uses a terminal-style prompt and numbered results.
+Press **F8** to switch layouts. Legacy shows recent apps in a grid until you pin an item, then switches to a list. Classic uses a compact list. Dev uses a terminal-style prompt and numbered results.
 
 In any layout, type `cmd echo hello` or `ps Get-Date` and press **Enter** or select **Run**. Output appears in the launcher. Each command runs in a separate process with your Windows permissions. Review the full command before running it. Press **Esc** to stop it. Hiding QuickShell leaves the command running.
 
@@ -91,12 +112,13 @@ QuickShell can show cached results while it checks folders for changes. It reuse
 
 | Location | Contents |
 | --- | --- |
-| `Data/quickshell-settings.txt` | Search, appearance, shortcut and command preferences |
+| `Data/quickshell-settings.txt` | Preferences, pins and aliases |
+| `Data/quickshell-settings.bak` | Backup used to recover missing or damaged settings |
 | `Data/quickshell-theme.txt` | Selected layout |
 | `Data/quickshell-apps.txt` | Recent app paths and launch counts |
 | `%LOCALAPPDATA%\QuickShell\files-v1.bin` | File names, paths, sizes and directory timestamps |
 
-Right-click a recent app and select **Forget this app** to remove its history and launch count. **Clear all** resets the entire list and all launch counts.
+Right-click a recent app and select **Forget this app** to remove its history and launch count. Clearing recent apps resets launch counts and keeps your pins and aliases.
 
 QuickShell does not save search terms. The index contains no file contents or command history. To remove it, disable caching in **Settings → Index & memory** and select **Save**.
 
