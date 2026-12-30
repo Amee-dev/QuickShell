@@ -85,11 +85,16 @@ impl Engine {
         thread::spawn(move || {
             while let Ok(first) = requests.recv() {
                 let job = requests.try_iter().last().unwrap_or(first);
-                let Some(results) = job.index.search_until(&job.query, || {
-                    latest.load(Ordering::Relaxed) != job.generation
-                }) else {
+                let cancelled = || latest.load(Ordering::Relaxed) != job.generation;
+                let found = if let Some(path) = &job.query.browse {
+                    windows::browse(path, job.query.kind, cancelled)
+                } else {
+                    job.index.search_until(&job.query, cancelled)
+                };
+                let Some(mut results) = found else {
                     continue;
                 };
+                job.index.suggest(&job.query, &mut results);
                 if responses.publish(&latest, job.generation, results) {
                     repaint.request_repaint();
                 }
@@ -141,6 +146,7 @@ impl Engine {
         self.stop = if settings.live { Stop::new() } else { None };
         let stop = self.stop.clone();
         thread::spawn(move || {
+            let started = std::time::Instant::now();
             let mut catalog = windows::programs(&cancel);
             let excluded = if custom.is_none() {
                 windows::windows_dir()
@@ -199,6 +205,8 @@ impl Engine {
                     }
                 });
             }
+            catalog.index.elapsed_ms = started.elapsed().as_millis();
+            catalog.index.restored = restored;
             publish(&catalog.index, true);
             if !restored
                 && let Some(p) = &cache_path

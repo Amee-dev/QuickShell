@@ -229,3 +229,168 @@ pub fn launch(path: &Path, reveal: bool, admin: bool) -> Result<(), &'static str
     };
     ok.then_some(()).ok_or("Windows could not open this item.")
 }
+
+// Expand a named variable only when the resulting string is a local drive path.
+// Never evaluate shell syntax or turn a variable into a command.
+pub fn browse_path(input: &str) -> Option<PathBuf> {
+    let input = input.trim().trim_matches('"');
+    let expanded;
+    let text = if let Some(rest) = input.strip_prefix('%') {
+        let (key, tail) = rest.split_once('%')?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_()-".contains(&b))
+        {
+            return None;
+        }
+        expanded = format!("{}{tail}", std::env::var(key).ok()?);
+        &expanded
+    } else {
+        input
+    };
+    let bytes = text.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'/' | b'\\')
+        || text[2..].contains([':', '\0', '"', ';'])
+    {
+        return None;
+    }
+    Some(text.replace('/', r"\").into())
+}
+
+pub fn browse(
+    path: &Path,
+    filter: Option<crate::search::Kind>,
+    cancel: impl Fn() -> bool,
+) -> Option<crate::search::Results> {
+    use crate::search::{Index, Kind, Query, Results};
+    use std::os::windows::fs::MetadataExt;
+    use std::sync::Arc;
+    let listing = path.as_os_str().as_encoded_bytes().ends_with(b"\\");
+    let mut index = Index::default();
+    if !listing && let Ok(meta) = path.metadata() {
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            let kind = path_kind(path, meta.is_dir());
+            if filter.is_none_or(|k| k == kind || (k == Kind::File && kind == Kind::App)) {
+                index.add_sized(path.parent()?, name, kind, meta.len());
+            }
+        }
+    } else {
+        let dir = if listing {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return Some(Results::default());
+        };
+        let parent: Arc<Path> = Arc::from(dir);
+        for e in entries.flatten() {
+            if cancel() {
+                return None;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            if m.file_attributes() & (0x2 | 0x4 | 0x400) != 0 {
+                continue;
+            }
+            let name = e.file_name();
+            let Some(name) = name.to_str() else { continue };
+            index.add_shared(
+                &parent,
+                name,
+                path_kind(Path::new(name), m.is_dir()),
+                m.len(),
+            );
+        }
+        index.compact_tail();
+        if !listing {
+            let term = path.file_name()?.to_str()?;
+            let pat = if term.contains(['*', '?']) {
+                term.to_owned()
+            } else {
+                format!("{term}*")
+            };
+            return index.search_until(&Query::parse(&format!("\"{pat}\""), filter), cancel);
+        }
+    }
+    index.search_until(&Query::parse("*", filter), cancel)
+}
+fn path_kind(path: &Path, folder: bool) -> crate::search::Kind {
+    use crate::search::Kind;
+    if folder {
+        Kind::Folder
+    } else if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"))
+    {
+        Kind::App
+    } else {
+        Kind::File
+    }
+}
+fn terminal_command(path: &Path, powershell: bool) -> std::io::Result<std::process::Command> {
+    let dir = if path.is_dir() {
+        path
+    } else {
+        path.parent().ok_or(std::io::ErrorKind::NotFound)?
+    };
+    let (exe, flag) = if powershell {
+        (r"WindowsPowerShell\v1.0\powershell.exe", "-NoProfile")
+    } else {
+        ("cmd.exe", "/D")
+    };
+    let mut command = std::process::Command::new(system_dir()?.join(exe));
+    command.arg(flag).current_dir(dir);
+    Ok(command)
+}
+pub fn terminal(path: &Path, powershell: bool) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    terminal_command(path, powershell)?
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE)
+        .spawn()?;
+    Ok(())
+}
+
+#[test]
+fn local_navigation_expands_paths_and_filters_direct_children() {
+    assert!(browse_path("%USERPROFILE%").unwrap().is_absolute());
+    assert!(browse_path(r"\\host\share").is_none());
+    assert!(browse_path("cmd echo %USERPROFILE%").is_none());
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    for suffix in [r"\", r"\*.rs", r"\mai", r"\main.rs"] {
+        let path = browse_path(&format!("{}{suffix}", dir.display())).unwrap();
+        let hits = browse(&path, None, || false).unwrap();
+        assert!(hits.position(&dir.join("main.rs")).is_some(), "{suffix}");
+        assert!(hits.position(&dir.join(r"ui\theme.rs")).is_none());
+    }
+}
+
+#[test]
+fn terminals_use_selected_directory_without_interpreting_path() {
+    use std::os::windows::process::CommandExt;
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    for ps in [false, true] {
+        let file = dir.join("main.rs");
+        let mut cmd = terminal_command(if ps { &dir } else { &file }, ps).unwrap();
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
+        let args = if ps {
+            ["-Command", "(Get-Location).Path"]
+        } else {
+            ["/C", "cd"]
+        };
+        let out = cmd
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .eq_ignore_ascii_case(&dir.to_string_lossy())
+        );
+    }
+}
