@@ -31,6 +31,32 @@ const TABS: [(Option<Kind>, &str); 4] = [
     (Some(Kind::Folder), "Folders"),
 ];
 
+// Keep the drive visible when the middle of a long Windows path is elided.
+fn compact_path(path: &str, limit: usize) -> std::borrow::Cow<'_, str> {
+    let prefix = path
+        .get(..3)
+        .filter(|p| p.ends_with(":\\") || p.ends_with(":/"))
+        .unwrap_or("");
+    let keep = limit.saturating_sub(prefix.len() + 1);
+    let mut tail = path.char_indices().rev();
+    let Some((last, ch)) = tail.nth(keep) else {
+        return path.into();
+    };
+    if tail.nth(prefix.len()).is_none() {
+        return path.into();
+    }
+    let start = last + ch.len_utf8();
+    format!("{prefix}…{}", &path[start..]).into()
+}
+
+fn path_tip(response: Response, item: &crate::search::Item) -> Response {
+    response
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_ui(|ui| {
+            ui.label(item.path.display().to_string());
+        })
+}
+
 pub struct Launcher {
     icons: Option<Icons>,
     console: Console,
@@ -413,7 +439,11 @@ impl Launcher {
                         DIM
                     });
                     let btn = Button::new(text)
-                        .fill(if active { SELECT } else { Color32::TRANSPARENT })
+                        .fill(if active {
+                            self.highlight(SELECT)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
                         .stroke(Stroke::NONE)
                         .min_size(vec2(56., 27.))
                         .corner_radius(6);
@@ -455,10 +485,28 @@ impl Launcher {
     }
 
     fn change_tab(&mut self, tab: usize) {
-        self.tab = tab;
-        self.search();
+        if self.tab != tab {
+            self.tab = tab;
+            self.search();
+        }
     }
 
+    fn no_matches(&self) -> &'static str {
+        if self.tab != 0 {
+            "No matches in this filter. Press Tab to switch."
+        } else if self.scope.is_some() {
+            "No matches here. Ctrl+O returns to your drives."
+        } else {
+            "No matches. Try a shorter name or press F5 to refresh."
+        }
+    }
+    fn highlight(&self, default: Color32) -> Color32 {
+        if self.engine.settings.accent == 0 {
+            default
+        } else {
+            self.accent().gamma_multiply(0.17)
+        }
+    }
     fn rows(&mut self, ui: &mut Ui) {
         if self.shell_command().is_some() {
             self.command_output(ui);
@@ -473,11 +521,11 @@ impl Launcher {
                 legacy::INK,
                 legacy::SUB,
                 self.accent(),
-                legacy::ACTIVE,
+                self.highlight(legacy::ACTIVE),
                 legacy::FAINT,
             )
         } else {
-            (LIGHT, DIM, self.accent(), SELECT, PANEL)
+            (LIGHT, DIM, self.accent(), self.highlight(SELECT), PANEL)
         };
         let recent = self.input.trim().is_empty();
         if recent && self.hits.len() == 0 && self.message.is_none() {
@@ -545,12 +593,12 @@ impl Launcher {
             if recent {
                 return;
             }
-            let msg = if self.query().text.is_empty() {
+            let msg = if self.input.trim().trim_matches('"').trim().is_empty() {
                 "Type a name to search."
             } else if self.engine.scanning || self.busy {
                 "Searching…"
             } else {
-                "No matches. Try a shorter name or another folder."
+                self.no_matches()
             };
             ui.centered_and_justified(|ui| ui.label(RichText::new(msg).size(15.).color(dim)));
             return;
@@ -575,9 +623,7 @@ impl Launcher {
                     let item = self.hits.get(i).expect("visible result");
                     let (rect, response) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 54.), Sense::click());
-                    let response = response
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(item.path.display().to_string());
+                    let response = path_tip(response, &item);
                     extras::actions(&response, recent, item.clone(), &mut self.action);
                     let selected = i == self.selected;
                     if response.clicked() {
@@ -638,8 +684,7 @@ impl Launcher {
                             item.path.parent().unwrap_or(&item.path)
                         }
                         .to_string_lossy();
-                        let start = parent.char_indices().rev().nth(70).map(|(i, _)| i);
-                        start.map_or_else(|| parent.to_string(), |i| format!("…{}", &parent[i..]))
+                        compact_path(&parent, 72).into_owned()
                     };
                     text.text(
                         c + vec2(59., 10.),
@@ -827,8 +872,12 @@ impl Launcher {
                 self.search();
             }
         }
-        if key(Key::Tab) && self.shell_command().is_none() {
-            self.change_tab((self.tab + 1) % TABS.len());
+        if !popup && self.shell_command().is_none() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab)) {
+                self.change_tab((self.tab + TABS.len() - 1) % TABS.len());
+            } else if key(Key::Tab) {
+                self.change_tab((self.tab + 1) % TABS.len());
+            }
         }
         let count = self.hits.len().max(1);
         if !popup && count > 1 && self.shell_command().is_none() {
@@ -855,10 +904,9 @@ impl Launcher {
             && !self.recall.is_empty()
             && (self.shell_command().is_some()
                 || self.cursor.is_some()
-                || matches!(
-                    self.input.to_lowercase().as_str(),
-                    "cmd" | "ps" | "powershell"
-                ));
+                || ["cmd", "ps", "powershell"]
+                    .iter()
+                    .any(|p| self.input.eq_ignore_ascii_case(p)));
         if history && (up || down) {
             if self.cursor.is_none() {
                 self.draft = self.input.clone();
@@ -1027,6 +1075,51 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_shortening_keeps_drive_and_unicode_suffix() {
+        let path = "D:\\workspace\\projects\\\u{65e5}\u{672c}\u{8a9e}";
+        let label = compact_path(path, 12);
+        assert!(label.starts_with("D:\\…") && label.ends_with("\u{65e5}\u{672c}\u{8a9e}"));
+        assert_eq!(label.chars().count(), 12);
+        assert_eq!(compact_path(r"C:\Tests", 8), r"C:\Tests");
+    }
+
+    #[test]
+    fn settings_help_and_reverse_filter_preserve_search() {
+        let ctx = Context::default();
+        theme::load_fonts(&ctx);
+        let mut app = Launcher::new(Theme::Dev, crate::tray::Tray::detached());
+        app.input = "*.pdf".into();
+        let original = app.engine.settings.clone();
+        let mut frame = |key, modifiers| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(710., 472.))),
+                modifiers,
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.update(ctx));
+            (app.prefs.is_some(), app.help.is_some(), app.tab)
+        };
+        assert_eq!(frame(Key::Comma, Modifiers::CTRL), (true, false, 0));
+        for _ in 0..5 {
+            assert_eq!(frame(Key::ArrowRight, Modifiers::NONE), (true, false, 0));
+        }
+        assert_eq!(frame(Key::F1, Modifiers::NONE), (true, true, 0));
+        assert_eq!(frame(Key::Escape, Modifiers::NONE), (true, false, 0));
+        assert_eq!(frame(Key::Escape, Modifiers::NONE), (false, false, 0));
+        assert_eq!(frame(Key::Tab, Modifiers::SHIFT), (false, false, 3));
+        assert_eq!(frame(Key::Tab, Modifiers::NONE), (false, false, 0));
+        assert_eq!(app.input, "*.pdf");
+        assert_eq!(app.engine.settings, original);
+    }
 
     #[test]
     fn shared_shell_and_help_render_in_every_theme_without_executing() {

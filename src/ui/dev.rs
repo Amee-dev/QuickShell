@@ -250,11 +250,7 @@ impl Launcher {
         }
         if n == 0 {
             if !recent && !self.busy && !self.engine.scanning {
-                let hint = if self.scope.is_some() {
-                    "No matches here. Ctrl+O searches all drives."
-                } else {
-                    "No matches. Try a shorter name or press F5 to refresh."
-                };
+                let hint = self.no_matches();
                 ui.centered_and_justified(|ui| {
                     ui.label(RichText::new(hint).font(mono(13.)).color(MUTED))
                 });
@@ -277,9 +273,7 @@ impl Launcher {
                     let item = self.hits.get(i).expect("visible result");
                     let (r, row) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 31.), Sense::click());
-                    let row = row
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(item.path.display().to_string());
+                    let row = path_tip(row, &item);
                     extras::actions(&row, recent, item.clone(), &mut self.action);
                     if row.clicked() {
                         clicked = Some(i);
@@ -287,7 +281,15 @@ impl Launcher {
                     let p = ui.painter();
                     let selected = i == self.selected;
                     if selected || row.hovered() {
-                        p.rect_filled(r, 0, if selected { ACTIVE } else { BAR });
+                        p.rect_filled(
+                            r,
+                            0,
+                            if selected {
+                                self.highlight(ACTIVE)
+                            } else {
+                                BAR
+                            },
+                        );
                     }
                     let c = r.left_center();
                     let (kind, color) = match item.kind {
@@ -344,12 +346,7 @@ impl Launcher {
                     let start = title.right().max(c.x + 319.) + 14.;
                     let room = ((clip.right() - start) / 7.6) as usize;
                     if room > 7 {
-                        let detail = path
-                            .char_indices()
-                            .rev()
-                            .nth(room - 3)
-                            .map(|(i, _)| format!("…{}", &path[i..]))
-                            .unwrap_or_else(|| path.to_string());
+                        let detail = compact_path(&path, room - 1);
                         p.with_clip_rect(clip.intersect(p.clip_rect())).text(
                             pos2(start, c.y),
                             Align2::LEFT_CENTER,

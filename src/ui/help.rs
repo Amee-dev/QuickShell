@@ -76,7 +76,7 @@ const TOPICS: &[Topic] = &[
         entries: &[
             (
                 "Tab  ·  Up / Down",
-                "Cycle filters and move between results. Page Up and Page Down jump through long lists.",
+                "Tab cycles filters. Shift+Tab goes back. Use Up and Down to move between results. Page Up and Page Down jump through long lists.",
             ),
             (
                 "Enter  ·  Ctrl+Enter",
@@ -90,7 +90,7 @@ const TOPICS: &[Topic] = &[
             ("F3  ·  F8", "Preview a result or cycle themes."),
             (
                 "Ctrl+,  ·  F1",
-                "Open Settings or toggle this guide. Use Left and Right here to switch topics.",
+                "Open Settings or toggle this guide. Use Left and Right to change sections in Settings or Help. Ctrl+S saves settings.",
             ),
             (
                 "Esc  ·  Ctrl+Q",
@@ -120,7 +120,7 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Appearance",
-                "Pick a layout, accent and interface scale in Settings. Save applies the changes. Back discards unsaved edits.",
+                "Pick a layout, accent and interface scale in Settings. Ctrl+S saves. Esc discards unsaved edits.",
             ),
         ],
     },
@@ -137,7 +137,7 @@ const TOPICS: &[Topic] = &[
                 "Windows reports changes while the index is loaded. Changes are grouped briefly. Use F5 if files or sizes look stale.",
             ),
             (
-                "Cache & memory",
+                "Index & memory",
                 "The Local AppData cache contains paths and sizes. Disable caching and save to remove it. The idle timer releases the in-memory index and stops watching drives while hidden.",
             ),
             (
@@ -159,116 +159,100 @@ impl Launcher {
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let step = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
         if step(Key::ArrowRight) {
+            active.copied = None;
             active.page = (active.page + 1) % TOPICS.len();
         }
         if step(Key::ArrowLeft) {
+            active.copied = None;
             active.page = (active.page + TOPICS.len() - 1) % TOPICS.len();
         }
         let size = vec2(710., 472.);
         if (ctx.content_rect().size() - size).length() > 1. {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
+        extras::sidebar(ctx, "guide-nav", "Help", |ui| {
+            for (i, t) in TOPICS.iter().enumerate() {
+                if extras::nav_button(ui, t.title, active.page == i, accent) {
+                    active.copied = None;
+                    active.page = i;
+                }
+            }
+            ui.add_space(12.);
+            ui.label(RichText::new("Left / Right   Topics").size(12.).color(DIM));
+            ui.separator();
+            ui.label(
+                RichText::new("Click an example to copy it.")
+                    .size(12.)
+                    .color(DIM),
+            );
+            ui.add_space(8.);
+            ui.label(RichText::new("Show launcher").size(12.).color(DIM));
+            ui.label(if self.tray.hotkey {
+                extras::KEYS[self.engine.settings.shortcut]
+            } else {
+                "Shortcut unavailable"
+            });
+        });
         CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG).inner_margin(18))
+            .frame(Frame::new().fill(BG).inner_margin(20))
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = vec2(12., 8.);
+                ui.spacing_mut().item_spacing = vec2(10., 8.);
+                let topic = &TOPICS[active.page];
                 ui.horizontal(|ui| {
-                    ui.heading(RichText::new("QuickShell Help").color(LIGHT));
-                    ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).color(DIM));
+                    ui.label(
+                        RichText::new(topic.title)
+                            .font(legacy::heading(21.))
+                            .color(LIGHT),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Back    Esc").clicked() {
-                            close = true;
+                        close |= ui.button("Back   Esc").clicked();
+                    });
+                });
+                ui.label(RichText::new(topic.intro).color(DIM));
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt(("guide", active.page))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.;
+                        ui.set_width(ui.available_width() - 10.);
+                        for &(title, detail) in topic.entries {
+                            let example = matches!(
+                                title,
+                                "notepad"
+                                    | "drive:d ext:pdf"
+                                    | "*.rs"
+                                    | "appdata"
+                                    | "cmd ipconfig"
+                                    | "ps Get-Date"
+                                    | "250*4+15"
+                            );
+                            if example {
+                                let response = ui
+                                    .add(
+                                        Button::new(RichText::new(title).monospace().color(accent))
+                                            .fill(PANEL),
+                                    )
+                                    .on_hover_text("Copy example");
+                                if response.clicked() {
+                                    ctx.copy_text(title.to_owned());
+                                    active.copied = Some(title);
+                                }
+                                if active.copied == Some(title) {
+                                    ui.painter().text(
+                                        response.rect.right_center() + vec2(8., 0.),
+                                        Align2::LEFT_CENTER,
+                                        "Copied",
+                                        FontId::proportional(12.),
+                                        DIM,
+                                    );
+                                }
+                            } else {
+                                ui.label(RichText::new(title).strong().color(LIGHT));
+                            }
+                            ui.label(RichText::new(detail).color(Color32::from_gray(195)));
+                            ui.add_space(5.);
                         }
                     });
-                });
-                ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(155., ui.available_height()),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            for (i, t) in TOPICS.iter().enumerate() {
-                                let selected = active.page == i;
-                                let name = RichText::new(t.title).color(if selected {
-                                    accent
-                                } else {
-                                    LIGHT
-                                });
-                                if ui
-                                    .add_sized([153., 32.], Button::new(name).selected(selected))
-                                    .clicked()
-                                {
-                                    active.page = i;
-                                }
-                            }
-                            ui.add_space(12.);
-                            ui.label(RichText::new("Left / Right   Topics").small().color(DIM));
-                            ui.separator();
-                            ui.label(
-                                RichText::new("Click an example to copy it.")
-                                    .small()
-                                    .color(DIM),
-                            );
-                            ui.add_space(8.);
-                            ui.label(RichText::new("Show launcher").small().color(DIM));
-                            ui.label(if self.tray.hotkey {
-                                extras::KEYS[self.engine.settings.shortcut]
-                            } else {
-                                "Shortcut unavailable"
-                            });
-                        },
-                    );
-                    ui.vertical(|ui| {
-                        let topic = &TOPICS[active.page];
-                        ui.heading(RichText::new(topic.title).color(accent));
-                        ui.label(RichText::new(topic.intro).color(DIM));
-                        ui.separator();
-                        ScrollArea::vertical()
-                            .id_salt(("guide", active.page))
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 5.;
-                                for &(title, detail) in topic.entries {
-                                    let example = matches!(
-                                        title,
-                                        "notepad"
-                                            | "drive:d ext:pdf"
-                                            | "*.rs"
-                                            | "appdata"
-                                            | "cmd ipconfig"
-                                            | "ps Get-Date"
-                                            | "250*4+15"
-                                    );
-                                    if example {
-                                        let response = ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new(title).monospace().color(accent),
-                                                )
-                                                .fill(PANEL),
-                                            )
-                                            .on_hover_text("Copy example");
-                                        if response.clicked() {
-                                            ctx.copy_text(title.to_owned());
-                                            active.copied = Some(title);
-                                        }
-                                        if active.copied == Some(title) {
-                                            ui.painter().text(
-                                                response.rect.right_center() + vec2(8., 0.),
-                                                Align2::LEFT_CENTER,
-                                                "Copied",
-                                                FontId::proportional(12.),
-                                                DIM,
-                                            );
-                                        }
-                                    } else {
-                                        ui.label(RichText::new(title).strong().color(LIGHT));
-                                    }
-                                    ui.label(RichText::new(detail).color(Color32::from_gray(195)));
-                                    ui.add_space(5.);
-                                }
-                            });
-                    });
-                });
             });
         if close {
             self.help = None;

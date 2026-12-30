@@ -17,6 +17,7 @@ pub(super) struct Preferences {
     tab: usize,
     error: Option<&'static str>,
     drives: Vec<char>,
+    cache_path: Option<String>,
 }
 pub(super) enum Action {
     Copy,
@@ -29,6 +30,7 @@ pub(super) struct Preview {
     pub(super) item: Arc<Item>,
     text: String,
     info: String,
+    copied: bool,
 }
 impl Preview {
     pub(super) fn new(item: Arc<Item>) -> Self {
@@ -62,7 +64,12 @@ impl Preview {
         } else {
             info.push_str("Item unavailable");
         }
-        Self { item, text, info }
+        Self {
+            item,
+            text,
+            info,
+            copied: false,
+        }
     }
 }
 fn text_type(path: &Path) -> bool {
@@ -135,16 +142,246 @@ pub(super) fn actions(
         }
     });
 }
+fn accent_for(theme: Theme, index: usize) -> Color32 {
+    match index {
+        0 => match theme {
+            Theme::Classic => MINT,
+            Theme::Dev => dev::GREEN,
+            Theme::Legacy => legacy::ACCENT,
+        },
+        n => COLORS[n],
+    }
+}
+fn section(ui: &mut Ui, title: &str, accent: Color32) {
+    ui.label(
+        RichText::new(title)
+            .font(legacy::heading(14.))
+            .color(accent),
+    );
+}
+fn note(ui: &mut Ui, text: &str) {
+    ui.label(RichText::new(text).size(13.).color(DIM));
+}
+pub(super) fn nav_button(ui: &mut Ui, title: &str, selected: bool, accent: Color32) -> bool {
+    let text = RichText::new(title)
+        .size(14.)
+        .color(if selected { accent } else { LIGHT });
+    let mut button = Button::new(text).stroke(Stroke::NONE).corner_radius(6);
+    if selected {
+        button = button.fill(accent.gamma_multiply(0.14));
+    } else {
+        button = button.frame_when_inactive(false);
+    }
+    ui.add_sized([ui.available_width(), 34.], button)
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+}
+
+pub(super) fn sidebar(
+    ctx: &Context,
+    id: &'static str,
+    title: &str,
+    contents: impl FnOnce(&mut Ui),
+) {
+    SidePanel::left(id)
+        .exact_width(172.)
+        .resizable(false)
+        .show_separator_line(false)
+        .frame(
+            Frame::new()
+                .inner_margin(14)
+                .fill(Color32::from_rgb(14, 17, 23)),
+        )
+        .show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.add_space(6.);
+            ui.label(RichText::new(title).font(legacy::heading(22.)).color(LIGHT));
+            ui.add_space(12.);
+            contents(ui);
+        });
+}
+
+impl Preferences {
+    fn search_page(&mut self, ui: &mut Ui, accent: Color32) {
+        let s = &mut self.draft;
+        section(ui, "Local drives", accent);
+        ui.horizontal_wrapped(|ui| {
+            for &d in &self.drives {
+                let mut on = !s.ignored.contains(d);
+                if ui.checkbox(&mut on, format!("{d}:")).changed() {
+                    if on {
+                        s.ignored.retain(|c| c != d);
+                    } else {
+                        s.ignored.push(d);
+                    }
+                }
+            }
+        });
+        if self.drives.iter().all(|d| s.ignored.contains(*d)) {
+            note(
+                ui,
+                "No drives selected. App shortcuts and known folders are still available.",
+            );
+        }
+        ui.checkbox(
+            &mut s.learn,
+            "Use app launch counts to break ties in results",
+        );
+        ui.checkbox(
+            &mut s.hide_on_open,
+            "Hide QuickShell after opening a result",
+        );
+        ui.add_space(4.);
+        ui.separator();
+        ui.horizontal(|ui| {
+            section(ui, "Excluded folders", accent);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Add folder…").clicked()
+                    && let Some(p) = rfd::FileDialog::new().pick_folder()
+                    && !s.exclusions.contains(&p)
+                {
+                    s.exclusions.push(p);
+                }
+            });
+        });
+        if s.exclusions.is_empty() {
+            note(
+                ui,
+                "Add a folder to skip it and its subfolders during indexing.",
+            );
+        }
+        s.exclusions.retain(|p| {
+            ui.horizontal(|ui| {
+                let keep = !ui.small_button("Remove").clicked();
+                ui.add(Label::new(p.display().to_string()).truncate());
+                keep
+            })
+            .inner
+        });
+    }
+    fn memory_page(&mut self, ui: &mut Ui, accent: Color32) {
+        let s = &mut self.draft;
+        section(ui, "File index", accent);
+        ui.checkbox(&mut s.live, "Track file changes while the index is loaded");
+        ui.checkbox(&mut s.cache, "Save a local index for faster reopening");
+        note(
+            ui,
+            if s.cache {
+                "QuickShell saves paths and sizes in Local AppData. File contents stay out of the index."
+            } else {
+                "Saving removes the local cache. The next launch will scan your drives."
+            },
+        );
+        if s.cache
+            && let Some(path) = &self.cache_path
+        {
+            ui.add(
+                Label::new(RichText::new(path).monospace().size(11.).color(DIM))
+                    .truncate()
+                    .selectable(true),
+            );
+        }
+        ui.add_space(4.);
+        ui.separator();
+        section(ui, "Release memory after hiding", accent);
+        ui.horizontal_wrapped(|ui| {
+            for (n, label) in [
+                (0, "Immediately"),
+                (30, "30 sec"),
+                (120, "2 min"),
+                (600, "10 min"),
+            ] {
+                ui.selectable_value(&mut s.idle, n, label);
+            }
+        });
+        note(
+            ui,
+            "Shorter delays free RAM sooner. A longer delay keeps search ready when you reopen QuickShell.",
+        );
+    }
+    fn appearance_page(&mut self, ui: &mut Ui, accent: Color32) {
+        let s = &mut self.draft;
+        section(ui, "Layout", accent);
+        ui.horizontal(|ui| {
+            for t in [Theme::Classic, Theme::Legacy, Theme::Dev] {
+                ui.selectable_value(&mut self.theme, t, t.name());
+            }
+        });
+        section(ui, "Accent", accent);
+        ui.horizontal_wrapped(|ui| {
+            for (i, title) in ["Theme", "Mint", "Sky", "Lilac", "Amber", "Rose"]
+                .iter()
+                .enumerate()
+            {
+                ui.selectable_value(
+                    &mut s.accent,
+                    i,
+                    RichText::new(*title).color(if i == 0 { LIGHT } else { COLORS[i] }),
+                );
+            }
+        });
+        section(ui, "Interface scale", accent);
+        ui.horizontal(|ui| {
+            for n in [90, 100, 110, 125] {
+                ui.selectable_value(&mut s.scale, n, format!("{n}%"));
+            }
+        });
+        ui.add_space(6.);
+        let color = accent_for(self.theme, s.accent);
+        let (sample, font, fill) = match self.theme {
+            Theme::Dev => ("$  notepad", dev::mono(16.), Color32::from_rgb(10, 14, 16)),
+            Theme::Classic => ("Search    Notepad", FontId::proportional(16.), PANEL),
+            Theme::Legacy => ("Notepad", legacy::heading(17.), legacy::FAINT),
+        };
+        Frame::new()
+            .fill(fill)
+            .corner_radius(8)
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let mut font = font;
+                    font.size *= s.scale as f32 / 100.;
+                    ui.label(RichText::new(sample).font(font).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        note(ui, "Preview");
+                    });
+                });
+            });
+    }
+    fn shortcuts_page(&mut self, ui: &mut Ui, accent: Color32) {
+        let s = &mut self.draft;
+        section(ui, "Show QuickShell", accent);
+        ui.horizontal_wrapped(|ui| {
+            for (i, k) in KEYS.iter().enumerate() {
+                ui.selectable_value(&mut s.shortcut, i, *k);
+            }
+        });
+        ui.separator();
+        Grid::new("shortcut-list")
+            .spacing([28., 7.])
+            .show(ui, |ui| {
+                for (keys, action) in [
+                    ("Ctrl + ,", "Settings"),
+                    ("F1", "Help"),
+                    ("F3", "Preview"),
+                    ("F5", "Refresh index"),
+                    ("F8", "Switch theme"),
+                    ("Ctrl + O", "Choose or reset location"),
+                    ("Ctrl + Enter", "Reveal in Explorer"),
+                    ("Ctrl + Shift + P", "Copy selected path"),
+                    ("Ctrl + Q", "Quit QuickShell"),
+                ] {
+                    ui.label(RichText::new(keys).monospace().color(accent));
+                    ui.label(action);
+                    ui.end_row();
+                }
+            });
+    }
+}
 impl Launcher {
     pub(super) fn accent(&self) -> Color32 {
-        match self.engine.settings.accent {
-            0 => match self.theme {
-                Theme::Classic => MINT,
-                Theme::Dev => dev::GREEN,
-                Theme::Legacy => legacy::ACCENT,
-            },
-            n => COLORS[n],
-        }
+        accent_for(self.theme, self.engine.settings.accent)
     }
     pub(super) fn perform(&mut self, ctx: &Context) {
         if let Some((action, item)) = self.action.take() {
@@ -203,141 +440,203 @@ impl Launcher {
             tab: 0,
             error: None,
             drives,
+            cache_path: windows::cache_path().map(|p| p.display().to_string()),
         });
         self.pending_enter = None;
     }
     pub(super) fn detail_panel(&mut self, ctx: &Context) {
         let mut close = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let accent = self.accent();
-        let mut save = false;
-        let is_preview = self.preview.is_some();
-        let desired = vec2(678., 440.);
+        let desired = vec2(710., 472.);
         if (ctx.content_rect().size() - desired).length() > 1. {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(desired));
         }
-        CentralPanel::default().frame(egui::Frame::new().fill(BG).inner_margin(20)).show(ctx,|ui|{
-            ui.spacing_mut().item_spacing=vec2(10.,8.);
-            ui.spacing_mut().button_padding=vec2(10.,6.);
-            ui.visuals_mut().selection.bg_fill=Color32::from_rgb(44,64,81);
-            ui.horizontal(|ui|{
-                ui.label(RichText::new(if is_preview {"File preview"}else{"Settings"}).size(22.).strong().color(LIGHT));
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    if ui.button("Back   Esc").clicked(){close=true;}
-                    if !is_preview && ui.button(RichText::new("Save").color(accent)).clicked(){save=true;}
-                });
-            });
-            ui.separator();
-            if let Some(p)=&self.preview {
-                ui.label(RichText::new(&p.item.title).strong().color(accent));
-                ui.label(p.item.path.display().to_string());
-                ui.horizontal(|ui|{
+        if let Some(p) = &mut self.preview {
+            CentralPanel::default()
+                .frame(Frame::new().fill(BG).inner_margin(20))
+                .show(ctx, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(10., 8.);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("File preview")
+                                .font(legacy::heading(20.))
+                                .color(LIGHT),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            close |= ui.button("Back   Esc").clicked();
+                            if ui
+                                .button(if p.copied { "Copied" } else { "Copy path" })
+                                .clicked()
+                            {
+                                ctx.copy_text(p.item.path.display().to_string());
+                                p.copied = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add(
+                        Label::new(RichText::new(&p.item.title).strong().color(accent)).truncate(),
+                    );
+                    ui.add(
+                        Label::new(p.item.path.display().to_string())
+                            .truncate()
+                            .selectable(true),
+                    );
                     ui.label(RichText::new(&p.info).color(DIM));
-                    if ui.button("Copy path").clicked(){ctx.copy_text(p.item.path.display().to_string());}
+                    ui.separator();
+                    ScrollArea::both()
+                        .id_salt(("preview", &p.item.path))
+                        .show(ui, |ui| {
+                            if p.text.is_empty() {
+                                ui.label("No plain text preview for this item.");
+                            } else {
+                                ui.add(
+                                    Label::new(RichText::new(&p.text).monospace().color(LIGHT))
+                                        .selectable(true),
+                                );
+                            }
+                        });
                 });
-                ui.separator();
-                ScrollArea::both().show(ui,|ui|{
-                    if p.text.is_empty(){ui.label("No plain text preview for this item.");}
-                    else{ui.add(Label::new(RichText::new(&p.text).monospace().color(LIGHT)).selectable(true));}
-                });
-                return;
+            if close {
+                self.preview = None;
+                ctx.request_repaint();
             }
-            let Some(pref)=&mut self.prefs else{return;};
-            ui.horizontal(|ui|{
-                for (i,t) in ["Search","Appearance","Shortcuts","Commands","Help"].iter().enumerate(){
-                    ui.selectable_value(&mut pref.tab,i,*t);
+            return;
+        }
+        let Some(pref) = &mut self.prefs else {
+            return;
+        };
+        let mut save = ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::S));
+        let pages = [
+            "Search",
+            "Index & memory",
+            "Appearance",
+            "Shortcuts",
+            "Commands",
+        ];
+        let step = |key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if step(Key::ArrowRight) {
+            pref.tab = (pref.tab + 1) % pages.len();
+        }
+        if step(Key::ArrowLeft) {
+            pref.tab = (pref.tab + pages.len() - 1) % pages.len();
+        }
+        sidebar(ctx, "settings-nav", "Settings", |ui| {
+            for (i, title) in pages.iter().enumerate() {
+                if nav_button(ui, title, pref.tab == i, accent) {
+                    pref.tab = i;
                 }
-            });
-            if let Some(err)=pref.error {ui.colored_label(Color32::LIGHT_RED,err);}
-            ui.add_space(4.);
-            let s=&mut pref.draft;
-            ScrollArea::vertical().id_salt(pref.tab).show(ui,|ui|{
-                ui.set_width(ui.available_width());
-                match pref.tab{
-                    0=>{
-                        ui.horizontal_wrapped(|ui|{
-                            ui.label(RichText::new("Local drives").color(accent));
-                            for &d in &pref.drives{
-                                let mut on=!s.ignored.contains(d);
-                                if ui.checkbox(&mut on,format!("{d}:")).changed(){
-                                    if on{s.ignored.retain(|c|c!=d);}else{s.ignored.push(d);}
-                                }
-                            }
-                        });
-                        ui.checkbox(&mut s.live,"Update results as local files change");
-                        ui.checkbox(&mut s.cache,"Keep a filename index in Local AppData for faster reopening");
-                        ui.checkbox(&mut s.learn,"Use local launch counts to rank matching apps");
-                        ui.checkbox(&mut s.hide_on_open,"Hide QuickShell after opening a result");
-                        ui.horizontal(|ui|{
-                            ui.label("Release index after hiding");
-                            for (n,label) in [(0,"Immediately"),(30,"30 sec"),(120,"2 min"),(600,"10 min")] {ui.selectable_value(&mut s.idle,n,label);}
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui|{
-                            ui.label(RichText::new("Excluded folders").color(accent));
-                            if ui.button("Add folder…").clicked() && let Some(p)=rfd::FileDialog::new().pick_folder() && !s.exclusions.contains(&p){s.exclusions.push(p);}
-                        });
-                        s.exclusions.retain(|p|ui.horizontal(|ui|{
-                            let keep=!ui.small_button("Remove").clicked();
-                            ui.label(p.display().to_string());keep
-                        }).inner);
-                    }
-                    1=>{
-                        ui.label(RichText::new("Layout").color(accent));
-                        ui.horizontal(|ui|{for t in [Theme::Classic,Theme::Legacy,Theme::Dev]{ui.selectable_value(&mut pref.theme,t,t.name());}});
-                        ui.label(RichText::new("Accent").color(accent));
-                        ui.horizontal(|ui|{
-                            for (i,title) in ["Theme","Mint","Sky","Lilac","Amber","Rose"].iter().enumerate(){
-                                ui.selectable_value(&mut s.accent,i,RichText::new(*title).color(if i==0 {LIGHT}else{COLORS[i]}));
-                            }
-                        });
-                        ui.label(RichText::new("Interface scale").color(accent));
-                        ui.horizontal(|ui|{for n in [90,100,110,125]{ui.selectable_value(&mut s.scale,n,format!("{n}%"));}});
-                        ui.add_space(8.);
-                        ui.label("Save to apply the selected layout, accent and scale.");
-                    }
-                    2=>{
-                        ui.label(RichText::new("Show QuickShell").color(accent));
-                        ui.horizontal(|ui|{for (i,k) in KEYS.iter().enumerate(){ui.selectable_value(&mut s.shortcut,i,*k);}});
-                        ui.separator();
-                        for (keys,action) in [
-                            ("Ctrl + ,","Settings"),("F1","Help"),("F3","Preview"),("F5","Refresh index"),
-                            ("F8","Switch theme"),("Ctrl + O","Choose or reset location"),
-                            ("Ctrl + Enter","Reveal in Explorer"),("Ctrl + Shift + P","Copy selected path"),("Ctrl + Q","Quit QuickShell")] {
-                            ui.horizontal(|ui|{
-                                ui.add_sized([136.,20.],Label::new(RichText::new(keys).monospace().color(accent)));
-                                ui.label(action);
-                            });
-                        }
-                    }
-                    3=>{
-                        ui.label(RichText::new("Local shells").strong().color(accent));
-                        ui.checkbox(&mut s.commands,"Enable CMD and PowerShell in every theme");
-                        ui.label("Use cmd or ps followed by a space. Enter runs the command with your Windows permissions. Disable to always search for these names.");
-                        ui.separator();
-                        ui.checkbox(&mut s.recall,"Keep up to 30 commands in memory until exit");
-                        ui.label("Arguments may contain sensitive information. Disabling commands or history clears recall on save.");
-                        if ui.add_enabled(!self.recall.is_empty(),Button::new(format!("Clear history now ({})",self.recall.len()))).clicked(){
-                            self.recall.clear();self.cursor=None;self.draft.clear();
-                        }
-                    }
-                    _=>{
-                        ui.label(RichText::new(concat!("QuickShell   ",env!("CARGO_PKG_VERSION"))).size(19.).color(accent));
-                        ui.label("Browse search examples, shell controls, shortcuts and privacy settings.");
-                        if ui.button("Open guide    F1").clicked(){self.help=Some(Default::default());ctx.request_repaint();}
-                        ui.separator();
-                        ui.label("Local filename cache");
-                        if let Some(path)=windows::cache_path(){ui.label(RichText::new(path.display().to_string()).small().color(DIM));}
-                    }
+            }
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                ui.label(
+                    RichText::new(concat!("QuickShell   ", env!("CARGO_PKG_VERSION")))
+                        .size(12.)
+                        .color(DIM),
+                );
+                if nav_button(ui, "Help     F1", false, accent) {
+                    self.help = Some(Default::default());
+                    ctx.request_repaint();
                 }
             });
         });
+        let dirty = |p: &Preferences| p.theme != self.theme || p.draft != self.engine.settings;
+        TopBottomPanel::bottom("settings-actions")
+            .exact_height(60.)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(BG)
+                    .inner_margin(Margin::symmetric(20, 12)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    if let Some(error) = pref.error {
+                        ui.colored_label(Color32::LIGHT_RED, error);
+                    } else if dirty(pref) {
+                        if ui.button("Undo changes").clicked() {
+                            pref.draft = self.engine.settings.clone();
+                            pref.theme = self.theme;
+                            pref.error = None;
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("Left / Right   Sections")
+                                .size(12.)
+                                .color(DIM),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let button = Button::new(RichText::new("Save   Ctrl+S").strong().color(BG))
+                            .fill(accent)
+                            .min_size(vec2(112., 32.));
+                        save |= ui.add_enabled(dirty(pref), button).clicked();
+                        close |= ui
+                            .add_sized(
+                                [94., 32.],
+                                Button::new(if dirty(pref) {
+                                    "Cancel   Esc"
+                                } else {
+                                    "Back   Esc"
+                                }),
+                            )
+                            .clicked();
+                    });
+                });
+            });
+        CentralPanel::default()
+            .frame(Frame::new().fill(BG).inner_margin(22))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 10.);
+                ui.spacing_mut().button_padding = vec2(9., 6.);
+                ui.visuals_mut().selection.bg_fill = accent.gamma_multiply(0.22);
+                ui.visuals_mut().override_text_color = Some(LIGHT);
+                ui.visuals_mut().widgets.inactive.fg_stroke.color = accent;
+                ui.label(RichText::new(pages[pref.tab]).font(legacy::heading(21.)).color(LIGHT));
+                ui.add_space(4.);
+                ScrollArea::vertical()
+                    .id_salt(("settings", pref.tab))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        match pref.tab {
+                            0 => pref.search_page(ui, accent),
+                            1 => pref.memory_page(ui, accent),
+                            2 => pref.appearance_page(ui, accent),
+                            3 => pref.shortcuts_page(ui, accent),
+                            _ => {
+                                let s = &mut pref.draft;
+                                section(ui, "Local shells", accent);
+                                ui.checkbox(&mut s.commands, "Enable CMD and PowerShell in every theme");
+                                note(ui, "Start with cmd or ps followed by a space. Enter runs the command with your Windows permissions.");
+                                ui.add_space(4.);
+                                ui.separator();
+                                section(ui, "Command history", accent);
+                                ui.add_enabled_ui(s.commands, |ui| {
+                                    ui.checkbox(&mut s.recall, "Remember up to 30 commands until exit");
+                                });
+                                note(ui, "Arguments can contain sensitive information. Turning off commands or history clears the list when you save.");
+                                let clear = Button::new(format!("Clear history now ({})", self.recall.len()));
+                                if ui.add_enabled(!self.recall.is_empty(), clear).clicked() {
+                                    self.recall.clear();
+                                    self.cursor = None;
+                                    self.draft.clear();
+                                }
+                            }
+                        }
+                    });
+            });
+        if save && !dirty(pref) {
+            close = true;
+            save = false;
+        }
         if save && let Some(mut prefs) = self.prefs.take() {
             let old = &self.engine.settings;
             let s = &prefs.draft;
             let change_key = s.shortcut != old.shortcut;
             if change_key && !self.tray.register(s.shortcut) {
                 self.tray.register(old.shortcut);
-                prefs.error = Some("That shortcut is already taken. Choose a different one.");
+                prefs.tab = 3;
+                prefs.error = Some("Shortcut already in use.");
                 self.prefs = Some(prefs);
                 return;
             }
@@ -345,7 +644,7 @@ impl Launcher {
                 if change_key {
                     self.tray.register(old.shortcut);
                 }
-                prefs.error = Some("Could not save settings beside QuickShell.exe.");
+                prefs.error = Some("Could not write settings.");
                 self.prefs = Some(prefs);
                 return;
             }
@@ -363,11 +662,15 @@ impl Launcher {
             }
             ctx.set_zoom_factor(s.scale as f32 / 100.);
             self.engine.settings = prefs.draft;
-            self.switch_theme(ctx, prefs.theme);
+
             if rebuild {
                 self.engine.scan(self.scope.clone());
             }
-            self.search();
+            if self.theme != prefs.theme {
+                self.switch_theme(ctx, prefs.theme);
+            } else {
+                self.search();
+            }
             if rebuild
                 && let Some(p) = windows::cache_path()
                 && !self.engine.settings.cache

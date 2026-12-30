@@ -92,7 +92,15 @@ impl Launcher {
             }
             let p = ui.painter();
             if i == self.selected || row.hovered() {
-                p.rect_filled(rect, 12, if i == self.selected { ACTIVE } else { FAINT });
+                p.rect_filled(
+                    rect,
+                    12,
+                    if i == self.selected {
+                        self.highlight(ACTIVE)
+                    } else {
+                        FAINT
+                    },
+                );
             }
             let center = rect.center() - vec2(0., 12.);
             if let Some(icon) = self.icons.as_mut().and_then(|icons| icons.get(&item.path)) {
@@ -173,7 +181,15 @@ impl Launcher {
                 .on_hover_text(format!("{label} · Tab"));
             let selected = i == self.tab;
             if selected || response.hovered() {
-                p.rect_filled(rect, 10, if selected { ACTIVE } else { FAINT });
+                p.rect_filled(
+                    rect,
+                    10,
+                    if selected {
+                        self.highlight(ACTIVE)
+                    } else {
+                        FAINT
+                    },
+                );
             }
             glyph(p, center, i, if selected { self.accent() } else { SUB });
             if response.clicked() {
