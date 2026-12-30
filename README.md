@@ -34,6 +34,7 @@ Manage up to 64 saved items in **Settings → Pins & aliases**, including up to 
 | `*.pdf` | List indexed PDFs |
 | `*.pdf -invoice -draft` | Exclude PDFs with “invoice” or “draft” in the filename |
 | `in:reports *.pdf` | Find PDFs with “reports” anywhere in the parent folder path |
+| `size:>1gb` | Find indexed files larger than 1 GiB across the current search scope |
 | `drive:d ext:pdf size:>1mb` | Find PDFs larger than 1 MiB on drive D |
 | `report ext:csv` | Find CSV files with “report” in the name |
 | `appdata` | Open your AppData folder |
@@ -107,6 +108,8 @@ Dev also supports `hex 255`, `dec FF`, `uuid` and `unix now`. The calculator wor
 Closing the window sends QuickShell to the system tray. Right-click the tray icon to enable **Start at sign-in**. Disable it before moving the executable.
 
 By default, QuickShell watches for file changes while the index is in memory. It releases the index after 30 seconds in the tray. You can change that interval in **Settings → Index & memory**. Press **F5** to refresh after connecting a drive or if results appear outdated.
+
+QuickShell can store identical filenames once in memory while keeping each file’s path and size separate. If two folders contain a file named `report.pdf`, both files remain searchable. Use `in:` to narrow results by folder or `size:` to distinguish them by size.
 
 QuickShell can show cached results while it checks folders for changes. It reuses the default index only when the cache is less than 24 hours old. Custom folders selected with **Ctrl + O** are excluded from the cache.
 
