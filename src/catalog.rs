@@ -55,9 +55,12 @@ impl Catalog {
             let stamp = fs::symlink_metadata(&folder)
                 .map(|m| m.last_write_time())
                 .unwrap_or(0);
-            let Ok(entries) = fs::read_dir(&folder) else {
-                self.index.skipped += 1;
-                continue;
+            let entries = match fs::read_dir(&folder) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.index.issue(&folder, err);
+                    continue;
+                }
             };
             let dir: Arc<Path> = Arc::from(folder.as_path());
             self.visited.insert(dir.clone(), stamp);
@@ -66,13 +69,19 @@ impl Catalog {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
-                let Ok(entry) = entry else {
-                    self.index.skipped += 1;
-                    continue;
+                let entry = match entry {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.index.issue(&folder, err);
+                        continue;
+                    }
                 };
-                let Ok(meta) = entry.metadata() else {
-                    self.index.skipped += 1;
-                    continue;
+                let meta = match entry.metadata() {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.index.issue(&entry.path(), err);
+                        continue;
+                    }
                 };
                 if meta.file_attributes() & HIDDEN_SYSTEM_OR_REPARSE != 0 {
                     continue;
@@ -80,7 +89,7 @@ impl Catalog {
                 let filename = entry.file_name();
                 let Some(title) = filename.to_str() else {
                     // Never turn an invalid filename into a different launch target.
-                    self.index.skipped += 1;
+                    self.index.issue(&entry.path(), "Invalid Unicode filename");
                     continue;
                 };
                 let kind = if meta.is_dir() {
@@ -219,6 +228,11 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert_eq!(catalog.index.skipped, 1);
+        assert!(catalog.index.issues[0].contains("does-not-exist"));
+        assert_eq!(
+            catalog.index.drive_counts().iter().sum::<usize>(),
+            catalog.index.count
+        );
         let hits = catalog.index.search(&Query::parse("main.rs", None));
         assert_eq!(hits.total, 1);
         assert_eq!(hits.items[0].path, root.join("src/main.rs"));

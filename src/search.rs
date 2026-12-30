@@ -168,9 +168,38 @@ pub struct Index {
     apps: HashMap<PathBuf, Arc<Item>>,
     pub count: usize,
     pub skipped: usize,
+    pub issues: Vec<Arc<str>>,
+    pub elapsed_ms: u128,
+    pub restored: bool,
 }
 
 impl Index {
+    pub fn drive_counts(&self) -> [usize; 26] {
+        let mut counts = [0; 26];
+        let mut add = |p: &Path, n| {
+            let bytes = p.as_os_str().as_encoded_bytes();
+            if bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic() {
+                counts[(bytes[0].to_ascii_uppercase() - b'A') as usize] += n;
+            }
+        };
+        for b in &self.blocks {
+            for d in &b.dirs {
+                add(&d.path, d.range().len());
+            }
+        }
+        for p in self.apps.keys().chain(self.places.keys()) {
+            add(p, 1);
+        }
+        counts
+    }
+    pub fn issue(&mut self, path: &Path, err: impl std::fmt::Display) {
+        self.skipped += 1;
+        if self.issues.len() < 16 {
+            self.issues
+                .push(format!("{}   ·   {err}", path.display()).into());
+        }
+    }
+
     pub fn place(&mut self, path: PathBuf, names: &'static [&'static str]) {
         if self.places.contains_key(&path) {
             return;
@@ -290,6 +319,50 @@ impl Index {
         self.search_until(query, || false).unwrap()
     }
 
+    // No fuzzy scan of indexed files. Only consult the existing small app table
+    // for an otherwise empty, unfiltered app query.
+    pub fn suggest(&self, q: &Query, hits: &mut Results) {
+        if hits.total > 0
+            || q.kind.is_some_and(|k| k != Kind::App)
+            || q.pattern
+            || q.ext.is_some()
+            || q.drive.is_some()
+            || q.size.is_some()
+            || q.folder.is_some()
+            || !q.negative.is_empty()
+            || q.browse.is_some()
+        {
+            return;
+        }
+        let a = q.text.strip_suffix(".exe").unwrap_or(&q.text).as_bytes();
+        if !(4..=48).contains(&a.len()) || !a.is_ascii() {
+            return;
+        }
+        for app in self.apps.values() {
+            let b = app.title.as_bytes();
+            if b.len() != a.len() {
+                continue;
+            }
+            let Some(i) = b
+                .iter()
+                .zip(a)
+                .position(|(x, y)| !x.eq_ignore_ascii_case(y))
+            else {
+                continue;
+            };
+            if i + 1 < a.len()
+                && b[i].eq_ignore_ascii_case(&a[i + 1])
+                && b[i + 1].eq_ignore_ascii_case(&a[i])
+                && b[i + 2..].eq_ignore_ascii_case(&a[i + 2..])
+            {
+                hits.items.push(app.clone());
+            }
+        }
+        hits.items.sort();
+        hits.total = hits.items.len();
+        hits.suggested = hits.total > 0;
+    }
+
     pub fn search_until(&self, query: &Query, cancelled: impl Fn() -> bool) -> Option<Results> {
         let mut result = Results::default();
         if query.text.is_empty() {
@@ -342,7 +415,8 @@ impl Index {
             }
         }
         for (q, item) in special {
-            if !query.in_scope(item.path.parent().unwrap_or(&item.path))
+            if query.excluded(&item.title)
+                || !query.in_scope(item.path.parent().unwrap_or(&item.path))
                 || query.ext.is_some()
                 || query.size.is_some()
             {
@@ -372,7 +446,8 @@ impl Index {
         } else {
             0
         };
-        let all_names = suffix == Some("")
+        let all_names = query.negative.is_empty()
+            && suffix == Some("")
             && query.kind.is_none()
             && query.ext.is_none()
             && query.size.is_none();
@@ -440,6 +515,7 @@ impl Index {
                             .as_bytes()
                             .get(name.len().saturating_sub(suffix.len())..)
                             .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix.as_bytes()))
+                            && (query.negative.is_empty() || !query.excluded(name))
                         {
                             result.total += 1;
                             ids.push(i as u16);
@@ -456,6 +532,9 @@ impl Index {
                     let Some(q) = query.quality(&lower, row.kind() == Kind::App) else {
                         continue;
                     };
+                    if query.negative.iter().any(|n| lower.contains(n)) {
+                        continue;
+                    }
                     result.total += 1;
                     if pattern {
                         ids.push(i as u16);
@@ -519,6 +598,7 @@ pub struct Results {
     pub items: Vec<Arc<Item>>,
     pub total: usize,
     groups: Vec<Matches>,
+    pub suggested: bool,
 }
 impl Results {
     pub fn recent(items: Vec<Arc<Item>>) -> Self {
@@ -623,6 +703,8 @@ pub struct Query {
     ext: Option<String>,
     folder: Option<String>,
     size: Option<(char, u64)>,
+    pub browse: Option<PathBuf>,
+    negative: Vec<String>,
     pub ranks: Arc<Vec<(PathBuf, u32)>>,
 }
 
@@ -634,6 +716,7 @@ impl Query {
         let mut folder = None;
         let mut size = None;
         let mut words = Vec::new();
+        let mut negative = Vec::new();
         for word in text.split_whitespace() {
             if let Some(d) = word.strip_prefix("drive:").map(|d| d.trim_end_matches(':'))
                 && d.len() == 1
@@ -650,11 +733,25 @@ impl Query {
                 ext = Some(e.to_owned());
             } else if let Some(s) = word.strip_prefix("size:").and_then(parse_size) {
                 size = Some(s);
+            } else if let Some(term) = word.strip_prefix('-').filter(|t| !t.is_empty())
+                && !input.trim().starts_with('"')
+                && (!words.is_empty()
+                    || ext.is_some()
+                    || drive.is_some()
+                    || folder.is_some()
+                    || size.is_some())
+            {
+                negative.push(term.to_owned());
             } else {
                 words.push(word);
             }
         }
-        let text = if drive.is_none() && ext.is_none() && size.is_none() && folder.is_none() {
+        let text = if negative.is_empty()
+            && drive.is_none()
+            && ext.is_none()
+            && size.is_none()
+            && folder.is_none()
+        {
             text
         } else if words.is_empty() {
             "*".into()
@@ -679,10 +776,23 @@ impl Query {
             folder,
             ext,
             size,
+            negative,
+            browse: None,
             ranks: Arc::default(),
         }
     }
 
+    fn excluded(&self, name: &str) -> bool {
+        self.negative.iter().any(|n| {
+            if name.is_ascii() && n.is_ascii() {
+                name.as_bytes()
+                    .windows(n.len())
+                    .any(|w| w.eq_ignore_ascii_case(n.as_bytes()))
+            } else {
+                name.to_lowercase().contains(n)
+            }
+        })
+    }
     fn rank(&self, path: &Path) -> i32 {
         self.ranks
             .iter()
@@ -828,6 +938,38 @@ mod tests {
             ix.add(Item { title, kind, path });
         }
         ix
+    }
+
+    #[test]
+    fn typo_suggestions_never_override_existing_results_or_filters() {
+        let ix = index(&[("Notepad", Kind::App)]);
+        for (name, expected) in [
+            ("notpead", true),
+            ("notepad", false),
+            ("drive:d notpead", false),
+            ("notpead*", false),
+        ] {
+            let q = Query::parse(name, None);
+            let mut r = ix.search(&q);
+            ix.suggest(&q, &mut r);
+            assert_eq!(r.suggested, expected);
+        }
+    }
+    #[test]
+    fn negative_filters_cover_fast_paths_and_unicode() {
+        let ix = index(&[
+            ("INVOICE.pdf", Kind::File),
+            ("notes.pdf", Kind::File),
+            ("résumé.pdf", Kind::File),
+        ]);
+        for (q, count) in [
+            ("*.pdf -invoice", 2),
+            ("* -invoice -rés", 1),
+            ("ext:pdf -NOTES", 2),
+            ("pdf -invoice", 2),
+        ] {
+            assert_eq!(ix.search(&Query::parse(q, None)).len(), count, "{q}");
+        }
     }
 
     #[test]

@@ -268,3 +268,101 @@ fn warmed_snapshot() {
         );
     }
 }
+
+#[test]
+#[ignore = "Measures two optional features on a local cache without changing it"]
+fn optional_costs() {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let roots = crate::windows::default_roots();
+    let cancel = AtomicBool::new(false);
+    let mut c = crate::windows::programs(&cancel);
+    if load(
+        &crate::windows::cache_path().unwrap(),
+        &roots,
+        &mut c,
+        &cancel,
+    )
+    .is_err()
+    {
+        c.walk(
+            roots.clone(),
+            false,
+            &cancel,
+            crate::windows::windows_dir().as_deref(),
+            |_| {},
+        );
+    }
+    let ix = &c.index;
+    // Best-case typo fallback: one adjacent transposition, no auxiliary index.
+    let q = Query::parse("notpead", None);
+    let mut times = [Vec::new(), Vec::new()];
+    for i in 0..62 {
+        let now = Instant::now();
+        let hits = ix.search(black_box(&q));
+        assert_eq!(hits.total, 0);
+        if i % 2 == 1 {
+            let mut result = hits;
+            ix.suggest(&q, &mut result);
+            assert!(black_box(result.suggested));
+        }
+        times[i % 2].push(now.elapsed());
+    }
+    for t in &mut times {
+        t.sort();
+    }
+    println!(
+        "Miss vs miss with app typo fallback (median): {:?} / {:?}",
+        times[0][15], times[1][15]
+    );
+    // Compare the current live refresh with the same refresh plus a delta snapshot.
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(c.visited.contains_key(dir.as_path()));
+    let tmp = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("delta-{}.bin", std::process::id()));
+    let mut times = [Vec::new(), Vec::new()];
+    let mut bytes = 0;
+    for i in 0..14 {
+        let start = Instant::now();
+        assert!(c.refresh(
+            [dir.clone()].into(),
+            &roots,
+            &cancel,
+            crate::windows::windows_dir().as_deref()
+        ));
+        if i % 2 == 1 {
+            let mut delta = Catalog::default();
+            for b in &c.index.blocks {
+                for d in &b.dirs {
+                    if d.path.as_ref() != dir && Some(d.path.as_ref()) != dir.parent() {
+                        continue;
+                    }
+                    delta.visited.insert(d.path.clone(), c.visited[&d.path]);
+                    for j in d.range() {
+                        delta.index.add_shared(
+                            &d.path,
+                            b.name(j),
+                            b.rows[j].kind(),
+                            b.size(&b.rows[j]),
+                        );
+                    }
+                }
+            }
+            assert!(delta.index.count > 0);
+            save(&tmp, &roots, &delta, &cancel).unwrap();
+        }
+        times[i % 2].push(start.elapsed());
+        if i % 2 == 1 {
+            bytes = fs::metadata(&tmp).unwrap().len();
+            fs::remove_file(&tmp).unwrap();
+        }
+    }
+    for t in &mut times {
+        t.sort();
+    }
+    println!(
+        "Live refresh vs refresh with incremental write (median): {:?} / {:?}, {} bytes per delta",
+        times[0][3], times[1][3], bytes
+    );
+}
