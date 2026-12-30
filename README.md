@@ -21,6 +21,8 @@ If you’re upgrading from v0.3.0, QuickShell moves your preferences and recent 
 | Query | Result |
 | --- | --- |
 | `notepad` | Find an app by name |
+| `*` | List all indexed entries in the current search scope |
+| `in:reports` | List entries whose parent folder path contains “reports” |
 | `*.pdf` | List indexed PDFs |
 | `in:reports *.pdf` | Find PDFs with “reports” anywhere in the parent folder path |
 | `drive:d ext:pdf size:>1mb` | Find PDFs larger than 1 MiB on drive D |
@@ -81,7 +83,9 @@ Closing the window sends QuickShell to the system tray. Right-click the tray ico
 
 By default, QuickShell watches for file changes while the index is in memory. It releases the index after 30 seconds in the tray. You can change that interval in **Settings → Search**. Press **F5** to refresh after connecting a drive or if results appear outdated.
 
-QuickShell saves the default index locally and reuses it only when it is less than 24 hours old. It can display cached results while it checks folders for changes. Custom folders selected with **Ctrl + O** are excluded from the cache.
+QuickShell can show cached results while it checks folders for changes. It reuses the default index only when the cache is less than 24 hours old. Custom folders selected with **Ctrl + O** are excluded from the cache.
+
+The cache format is unchanged from v0.4.0. You don’t need to clear the cache when upgrading to v0.4.1.
 
 | Location | Contents |
 | --- | --- |
