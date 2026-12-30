@@ -6,7 +6,7 @@ QuickShell is a keyboard launcher for Windows written in Rust. Type `notepad` to
 
 ## Getting started
 
-Save `QuickShell.exe` in a writable folder and run it. No installation is required. Press **F1** for the built-in guide. Use the left and right arrow keys to switch topics. Click an example to copy it, then press **Esc** to return to the launcher.
+Save `QuickShell.exe` in a writable folder and run it. No installation is required. Press **F1** for the built-in guide. Use the left and right arrow keys to switch topics. Click an example to copy it, then press **Esc** to return to the previous screen.
 
 QuickShell searches local fixed drives by default. Apps and folder shortcuts are available first. File results appear as indexing progresses.
 
@@ -34,7 +34,7 @@ Use `in:` with a case-insensitive path fragment. For example, `in:reports/2026` 
 
 Combine `in:`, `drive:`, `ext:` and `size:` in any order. Size comparisons accept `<`, `>` and `=`. Units use powers of 1024.
 
-Press **F3** to see file details and preview up to 12 KiB of supported text or source files. PDFs and images show details only. Right-click a result to copy its path or reveal it in Explorer. Executables also offer **Run as administrator**.
+Press **F3** to see file details and preview up to 12 KiB of supported text or source files. PDFs and images show details only. Select **Copy path** in the preview to copy the full path. Right-click a result to copy its path or reveal it in Explorer. Executables also offer **Run as administrator**.
 
 ## Shortcuts
 
@@ -42,12 +42,14 @@ Press **F3** to see file details and preview up to 12 KiB of supported text or s
 | --- | --- |
 | Ctrl + Alt + Space | Show QuickShell while it is running (default) |
 | ↑ / ↓ and Enter | Select and open a result |
-| Tab | Cycle through All, Apps, Files and Folders |
+| Tab / Shift + Tab | Cycle forward or backward through All, Apps, Files and Folders |
 | Page Up / Page Down | Move through results one page at a time |
 | Ctrl + Shift + P | Copy the selected path |
 | Ctrl + Enter | Show the result in Explorer |
 | Ctrl + O | Search one folder or restore the default locations |
 | Ctrl + , | Open Settings |
+| Ctrl + S | Save changes in Settings |
+| ← / → | Switch sections in Settings or topics in Help |
 | F1 | Open or close Help |
 | F3 | Preview the selected file |
 | F5 | Refresh the index after files change |
@@ -57,13 +59,15 @@ Press **F3** to see file details and preview up to 12 KiB of supported text or s
 
 ## Settings
 
-Press **Ctrl + ,** to open Settings. Select **Save** to apply changes.
+Press **Ctrl + ,** to open Settings. Select a section in the sidebar or use the left and right arrow keys. Press **Ctrl + S** to save or **Esc** to leave without saving. Select **Undo changes** to revert edits without closing Settings.
 
-- **Search** lets you choose drives, exclude folders, control live updates and caching, and use local launch counts to rank equally relevant apps. Turn off **Hide QuickShell after opening a result** to keep the launcher open.
-- **Appearance** lets you switch between Classic, Legacy and Dev, choose an accent color and scale the interface from 90% to 125%.
-- **Shortcuts** lets you change the global shortcut.
-- **Commands** lets you disable CMD and PowerShell and manage command history.
-- **Help** lists common shortcuts and links to the built-in guide.
+- **Search** lets you choose drives, exclude folders and use local launch counts to rank equally relevant apps. Turn off **Hide QuickShell after opening a result** to keep the launcher open.
+- **Index & memory** controls live file updates, local caching and when QuickShell releases the index after you hide the launcher. Choose immediately, 30 seconds, 2 minutes or 10 minutes.
+- **Appearance** lets you preview a layout and accent color and set the interface scale to 90%, 100%, 110% or 125%.
+- **Shortcuts** lets you change the global shortcut and review common keyboard controls.
+- **Commands** lets you disable CMD and PowerShell or turn off command history. **Clear history now** takes effect immediately, even if you leave without saving.
+
+Press **F1** to open Help from Settings. Press **Esc** to return to your edits.
 
 ## Layouts and commands
 
@@ -81,11 +85,9 @@ Dev also supports `hex 255`, `dec FF`, `uuid` and `unix now`. The calculator wor
 
 Closing the window sends QuickShell to the system tray. Right-click the tray icon to enable **Start at sign-in**. Disable it before moving the executable.
 
-By default, QuickShell watches for file changes while the index is in memory. It releases the index after 30 seconds in the tray. You can change that interval in **Settings → Search**. Press **F5** to refresh after connecting a drive or if results appear outdated.
+By default, QuickShell watches for file changes while the index is in memory. It releases the index after 30 seconds in the tray. You can change that interval in **Settings → Index & memory**. Press **F5** to refresh after connecting a drive or if results appear outdated.
 
 QuickShell can show cached results while it checks folders for changes. It reuses the default index only when the cache is less than 24 hours old. Custom folders selected with **Ctrl + O** are excluded from the cache.
-
-The cache format is unchanged from v0.4.0. You don’t need to clear the cache when upgrading to v0.4.1.
 
 | Location | Contents |
 | --- | --- |
@@ -96,7 +98,7 @@ The cache format is unchanged from v0.4.0. You don’t need to clear the cache w
 
 Right-click a recent app and select **Forget this app** to remove its history and launch count. **Clear all** resets the entire list and all launch counts.
 
-QuickShell does not save search terms. The index contains no file contents or command history. To remove it, disable caching in **Settings → Search** and select **Save**.
+QuickShell does not save search terms. The index contains no file contents or command history. To remove it, disable caching in **Settings → Index & memory** and select **Save**.
 
 ## Build on Windows
 
