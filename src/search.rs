@@ -623,7 +623,7 @@ pub struct Query {
     ext: Option<String>,
     folder: Option<String>,
     size: Option<(char, u64)>,
-    pub ranks: Vec<(PathBuf, u32)>,
+    pub ranks: Arc<Vec<(PathBuf, u32)>>,
 }
 
 impl Query {
@@ -679,7 +679,7 @@ impl Query {
             folder,
             ext,
             size,
-            ranks: Vec::new(),
+            ranks: Arc::default(),
         }
     }
 
@@ -1167,7 +1167,7 @@ mod tests {
         assert_eq!(r.get(0).unwrap().path, Path::new(r"D:\Movie.MP4"));
         assert_eq!(ix.search(&Query::parse("mini size:<1.5KB", None)).len(), 2);
         let mut q = Query::parse("test", None);
-        q.ranks.push((r"D:\test.exe".into(), 10));
+        Arc::make_mut(&mut q.ranks).push((r"D:\test.exe".into(), 10));
         assert_eq!(ix.search(&q).items[0].path, Path::new(r"D:\test.exe"));
         ix.add_entry(Path::new(r"C:\"), "tes.exe", Kind::App);
         q.text = "tes".into();

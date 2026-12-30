@@ -1,14 +1,14 @@
 //! Only paths of applications launched through QuickShell are stored.
 //! Resolve each path against the current app index before displaying or launching it.
 use crate::search::{Index, Item, Kind, Results};
-use std::{fs, io, path::PathBuf};
+use std::{fs, io, path::PathBuf, sync::Arc};
 
 const LIMIT: usize = 10;
 
 #[derive(Default)]
 pub struct History {
     paths: Vec<PathBuf>,
-    pub ranks: Vec<(PathBuf, u32)>,
+    pub ranks: Arc<Vec<(PathBuf, u32)>>,
 }
 
 fn location() -> io::Result<PathBuf> {
@@ -42,7 +42,10 @@ impl History {
                 ranks.push((path.into(), n));
             }
         }
-        Self { paths, ranks }
+        Self {
+            paths,
+            ranks: Arc::new(ranks),
+        }
     }
 
     pub fn record(&mut self, item: &Item, reveal: bool, learn: bool) -> bool {
@@ -55,9 +58,10 @@ impl History {
                 .iter()
                 .find(|(p, _)| *p == item.path)
                 .map_or(1, |(_, n)| n.saturating_add(1));
-            self.ranks.retain(|(p, _)| *p != item.path);
-            self.ranks.insert(0, (item.path.clone(), n));
-            self.ranks.truncate(128);
+            let ranks = Arc::make_mut(&mut self.ranks);
+            ranks.retain(|(p, _)| *p != item.path);
+            ranks.insert(0, (item.path.clone(), n));
+            ranks.truncate(128);
         }
         self.paths.retain(|p| *p != item.path);
         self.paths.insert(0, item.path.clone());
@@ -79,12 +83,12 @@ impl History {
 
     pub fn forget(&mut self, item: &Item) {
         self.paths.retain(|path| *path != item.path);
-        self.ranks.retain(|(path, _)| *path != item.path);
+        Arc::make_mut(&mut self.ranks).retain(|(path, _)| *path != item.path);
     }
 
     pub fn clear(&mut self) {
         self.paths.clear();
-        self.ranks.clear();
+        self.ranks = Arc::default();
     }
 
     fn encode(&self) -> String {
@@ -139,7 +143,7 @@ mod tests {
         loaded.forget(&a);
         let remaining = History::decode(&loaded.encode());
         assert_eq!(remaining.paths, vec![b.path.clone()]);
-        assert_eq!(remaining.ranks, vec![(b.path.clone(), 1)]);
+        assert_eq!(*remaining.ranks, vec![(b.path.clone(), 1)]);
         loaded.clear();
         assert!(loaded.encode().is_empty());
     }

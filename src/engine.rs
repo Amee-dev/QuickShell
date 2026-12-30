@@ -10,7 +10,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, Sender},
+        mpsc::{self, Sender},
     },
     thread,
 };
@@ -39,6 +39,26 @@ impl Wake {
 }
 
 type Snapshot = Arc<Mutex<Option<(Index, bool, String)>>>;
+// Wildcard results share index blocks. Serialize publication with invalidation
+// so a late reply cannot pin an old index after the idle timer fires.
+#[derive(Default)]
+struct Reply(Mutex<Option<Results>>);
+impl Reply {
+    fn publish(&self, latest: &AtomicU64, id: u64, hits: Results) -> bool {
+        let mut slot = self.0.lock().unwrap();
+        if latest.load(Ordering::Relaxed) != id {
+            return false;
+        }
+        *slot = Some(hits);
+        true
+    }
+    fn invalidate(&self, latest: &AtomicU64) -> u64 {
+        let id = latest.fetch_add(1, Ordering::Relaxed) + 1;
+        self.0.lock().unwrap().take();
+        id
+    }
+}
+
 pub struct Engine {
     pub wake: Wake,
     pub index: Arc<Index>,
@@ -50,13 +70,14 @@ pub struct Engine {
     generation: Arc<AtomicU64>,
     pub drives: String,
     tx: Sender<Request>,
-    rx: Receiver<(u64, Results)>,
+    reply: Arc<Reply>,
 }
 
 impl Engine {
     pub fn new() -> Self {
         let (tx, requests) = mpsc::channel::<Request>();
-        let (responses, rx) = mpsc::channel();
+        let reply = Arc::new(Reply::default());
+        let responses = reply.clone();
         let wake = Wake::default();
         let repaint = wake.clone();
         let generation = Arc::new(AtomicU64::new(0));
@@ -69,16 +90,15 @@ impl Engine {
                 }) else {
                     continue;
                 };
-                if responses.send((job.generation, results)).is_err() {
-                    break;
+                if responses.publish(&latest, job.generation, results) {
+                    repaint.request_repaint();
                 }
-                repaint.request_repaint();
             }
         });
         Self {
             wake,
             tx,
-            rx,
+            reply,
             index: Arc::default(),
             scanning: false,
             scan_rx: Default::default(),
@@ -95,11 +115,10 @@ impl Engine {
         if let Some(stop) = self.stop.take() {
             stop.signal();
         }
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.reply.invalidate(&self.generation);
         self.index = Arc::default();
         self.scan_rx = Default::default();
         self.scanning = false;
-        self.rx.try_iter().for_each(drop);
     }
 
     pub fn scan(&mut self, custom: Option<PathBuf>) {
@@ -221,7 +240,7 @@ impl Engine {
     }
 
     pub fn submit(&mut self, query: Query) {
-        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let generation = self.reply.invalidate(&self.generation);
         if query.text.is_empty() {
             return;
         }
@@ -233,11 +252,7 @@ impl Engine {
     }
 
     pub fn results(&self) -> Option<Results> {
-        self.rx
-            .try_iter()
-            .filter(|(id, _)| *id == self.generation.load(Ordering::Relaxed))
-            .map(|(_, r)| r)
-            .last()
+        self.reply.0.lock().unwrap().take()
     }
 }
 
@@ -247,7 +262,7 @@ impl Drop for Engine {
         if let Some(stop) = self.stop.take() {
             stop.signal();
         }
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.reply.invalidate(&self.generation);
     }
 }
 
@@ -255,6 +270,28 @@ impl Drop for Engine {
 mod tests {
     use super::*;
     use crate::search::{Item, Kind};
+
+    #[test]
+    fn late_wildcards_cannot_repopulate_a_released_index() {
+        let mut engine = Engine::new();
+        Arc::make_mut(&mut engine.index).add_entry(
+            std::path::Path::new(r"D:\test"),
+            "a.pdf",
+            Kind::File,
+        );
+        let gen_id = engine.generation.load(Ordering::Relaxed);
+        let q = Query::parse("*", None);
+        let delayed = engine.index.search(&q);
+        assert!(
+            engine
+                .reply
+                .publish(&engine.generation, gen_id, engine.index.search(&q))
+        );
+        engine.release();
+        assert!(engine.results().is_none());
+        assert!(!engine.reply.publish(&engine.generation, gen_id, delayed));
+        assert!(engine.results().is_none());
+    }
 
     #[test]
     fn stale_replies_do_not_replace_the_current_query() {
