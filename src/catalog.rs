@@ -40,11 +40,13 @@ impl Catalog {
         excluded: Option<&Path>,
         mut publish: impl FnMut(&Index),
     ) {
+        let mut names = crate::search::Builder::default();
         let mut pending = roots;
         let mut last = Instant::now();
         let mut count = self.index.count;
         while let Some(folder) = pending.pop() {
             if cancel.load(Ordering::Relaxed) {
+                names.flush(&mut self.index);
                 return;
             }
             if self.visited.contains_key(folder.as_path())
@@ -67,6 +69,7 @@ impl Catalog {
             let base = pending.len();
             for entry in entries {
                 if cancel.load(Ordering::Relaxed) {
+                    names.flush(&mut self.index);
                     return;
                 }
                 let entry = match entry {
@@ -121,11 +124,11 @@ impl Catalog {
                         self.app(stem, entry.path());
                     }
                 } else {
-                    self.index.add_shared(&dir, title, kind, meta.len());
+                    names.add(&mut self.index, &dir, title, kind, meta.len());
                     if self.index.count - count >= 4096
                         && last.elapsed() >= Duration::from_millis(300)
                     {
-                        self.index.compact_tail();
+                        names.flush(&mut self.index);
                         publish(&self.index);
                         last = Instant::now();
                         count = self.index.count;
@@ -143,7 +146,7 @@ impl Catalog {
                 });
             }
         }
-        self.index.compact_tail();
+        names.flush(&mut self.index);
     }
 
     // A name change affects the directory listing and, if a directory went

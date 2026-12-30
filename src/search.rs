@@ -27,7 +27,12 @@ const MAX_NAMES: usize = (1 << 14) - 1;
 const INDIRECT: usize = (1 << 16) - BLOCK_SIZE;
 #[derive(Default)]
 struct Block {
-    names: String,
+    // Page zero is local. Other pages are shared immutable bytes, never other
+    // blocks, so sharing cannot retain old rows, file sizes or directory paths.
+    pages: Vec<Arc<String>>,
+    raw_len: usize,
+    max_size: u64,
+    sizes: Vec<u16>,
     dirs: Vec<Directory>,
     rows: Vec<Row>,
     extras: Option<Box<Extras>>,
@@ -54,16 +59,12 @@ struct Extras {
 }
 struct Row {
     mask: u32,
-    end_kind: u16,
-    // Reserve one possible indirect code per row, even for all-large blocks.
-    size: u16,
+    // 14 bits offset, 10 bits byte length minus one, 6 bits page, 2 bits kind.
+    name_kind: u32,
 }
 impl Row {
-    fn end(&self) -> usize {
-        self.end_kind as usize & MAX_NAMES
-    }
     fn kind(&self) -> Kind {
-        match self.end_kind >> 14 {
+        match self.name_kind >> 30 {
             0 => Kind::App,
             1 => Kind::Folder,
             _ => Kind::File,
@@ -71,24 +72,123 @@ impl Row {
     }
 }
 
+// A bounded, build-only lookup table. Every hit is verified byte for byte.
+// Collisions or a full page list simply fall back to storing the name locally.
+#[derive(Default)]
+pub(crate) struct Builder {
+    slots: Vec<u32>,
+    tail: Block,
+    local: String,
+    rows: usize,
+}
+impl Builder {
+    // Mutable buffers stay private until a block or a progress snapshot is ready.
+    // No atomic ownership checks or copying of strings on the per-file path.
+    pub fn flush(&mut self, index: &mut Index) {
+        if self.tail.rows.is_empty() {
+            return;
+        }
+        let mut block = std::mem::take(&mut self.tail);
+        block
+            .pages
+            .insert(0, Arc::new(std::mem::take(&mut self.local)));
+        block.compact();
+        index.blocks.push(Arc::new(block));
+    }
+    pub fn add(&mut self, index: &mut Index, dir: &Arc<Path>, title: &str, kind: Kind, size: u64) {
+        if kind == Kind::Folder
+            && !index.places.is_empty()
+            && index.places.contains_key(&dir.join(title))
+        {
+            return;
+        }
+        if title.is_empty() || title.len() > 1024 {
+            index.issue(dir, "Unsupported filename length");
+            return;
+        }
+        if self.tail.rows.len() >= BLOCK_SIZE || self.tail.raw_len + title.len() > MAX_NAMES {
+            self.flush(index);
+        }
+        let address = self.find(&index.blocks, title).unwrap_or_else(|| {
+            let start = self.local.len();
+            self.local.push_str(title);
+            start as u32
+        });
+        self.tail.append(dir, title, kind, size, address);
+        self.rows += 1;
+        index.count += 1;
+    }
+
+    fn find(&mut self, previous: &[Arc<Block>], title: &str) -> Option<u32> {
+        let bytes = title.as_bytes();
+        if self.rows < 2048 || previous.len() >= (1 << 18) - 1 || bytes.len() < 8 {
+            return None;
+        }
+        if self.slots.is_empty() {
+            self.slots.resize(1 << 18, 0);
+        }
+        let mut h = bytes.len() as u64;
+        for &chunk in bytes.as_chunks::<8>().0 {
+            h = (h ^ u64::from_le_bytes(chunk)).wrapping_mul(0x9e3779b185ebca87);
+        }
+        let last = u64::from_le_bytes(bytes[bytes.len() - 8..].try_into().unwrap());
+        let hash = (h.rotate_left(23) ^ last).wrapping_mul(0x9e3779b185ebca87);
+        let slot = &mut self.slots[(hash >> 46) as usize];
+        let id = (*slot >> 14) as usize;
+        let start = *slot as usize & MAX_NAMES;
+        if id > 0 && id <= previous.len() {
+            let page = &previous[id - 1].pages[0];
+            if page.as_bytes().get(start..start + bytes.len()) == Some(bytes) {
+                let block = &mut self.tail;
+                let pos = block
+                    .pages
+                    .iter()
+                    .rposition(|p| Arc::ptr_eq(p, page))
+                    .or_else(|| {
+                        if block.pages.len() >= 63 {
+                            return None;
+                        }
+                        block.pages.push(page.clone());
+                        Some(block.pages.len() - 1)
+                    });
+                if let Some(n) = pos {
+                    return Some(((n as u32 + 1) << 24) | start as u32);
+                }
+            }
+        }
+        *slot = (((previous.len() + 1) << 14) | self.local.len()) as u32;
+        None
+    }
+}
+
 // Absence of a required letter rules out a match. Collisions only cost a
 // comparison. Non-ASCII names always use the Unicode case folding path.
-fn letters(text: &str) -> u32 {
-    let mut bits = 0;
-    for b in text.bytes() {
+const LETTERS: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
         if !b.is_ascii() {
-            return u32::MAX;
+            table[i] = u32::MAX;
+        } else if b.is_ascii_alphanumeric() {
+            table[i] = 1 << (b & 31);
         }
-        if b.is_ascii_alphanumeric() {
-            bits |= 1 << (b & 31);
-        }
+        i += 1;
     }
-    bits
+    table
+};
+#[inline]
+fn letters(text: &str) -> u32 {
+    text.bytes().fold(0, |bits, b| bits | LETTERS[b as usize])
 }
 
 impl Block {
     fn compact(&mut self) {
-        self.names.shrink_to_fit();
+        if let Some(page) = self.pages.first_mut().and_then(Arc::get_mut) {
+            page.shrink_to_fit();
+        }
+        self.pages.shrink_to_fit();
+        self.sizes.shrink_to_fit();
         self.dirs.shrink_to_fit();
         self.rows.shrink_to_fit();
         if let Some(extra) = &mut self.extras {
@@ -96,18 +196,31 @@ impl Block {
             extra.large.shrink_to_fit();
         }
     }
-    fn size(&self, row: &Row) -> u64 {
-        if (row.size as usize) < INDIRECT {
-            row.size.into()
+    fn size(&self, i: usize) -> u64 {
+        let size = self.sizes[i] as usize;
+        if size < INDIRECT {
+            size as u64
         } else {
-            self.extras.as_ref().expect("large file table").large[row.size as usize - INDIRECT]
+            self.extras.as_ref().expect("large file table").large[size - INDIRECT]
         }
     }
     fn directory(&self, i: usize) -> &Directory {
         &self.dirs[self.dirs.partition_point(|d| d.end as usize <= i)]
     }
     fn push(&mut self, parent: &Arc<Path>, title: &str, kind: Kind, size: u64) {
-        debug_assert!(self.rows.len() < BLOCK_SIZE && self.names.len() + title.len() <= MAX_NAMES);
+        if self.pages.is_empty() {
+            self.pages.push(Arc::default());
+        }
+        let page = Arc::make_mut(&mut self.pages[0]);
+        let address = page.len() as u32;
+        page.push_str(title);
+        self.append(parent, title, kind, size, address)
+    }
+    fn append(&mut self, parent: &Arc<Path>, title: &str, kind: Kind, size: u64, address: u32) {
+        debug_assert!(self.rows.len() < BLOCK_SIZE && self.raw_len + title.len() <= MAX_NAMES);
+        debug_assert!((1..=1024).contains(&title.len()));
+        self.raw_len += title.len();
+        self.max_size = self.max_size.max(size);
         if self.dirs.last().is_none_or(|d| {
             !Arc::ptr_eq(&d.path, parent) && d.path.as_os_str() != parent.as_os_str()
         }) {
@@ -139,16 +252,18 @@ impl Block {
             table.push(size);
             id
         };
-        self.names.push_str(title);
+        self.sizes.push(size);
         self.rows.push(Row {
-            end_kind: self.names.len() as u16 | ((kind as u16) << 14),
             mask,
-            size,
+            name_kind: address | ((title.len() as u32 - 1) << 14) | ((kind as u32) << 30),
         });
     }
+    #[inline]
     fn name(&self, i: usize) -> &str {
-        let start = if i == 0 { 0 } else { self.rows[i - 1].end() };
-        &self.names[start..self.rows[i].end()]
+        let bits = self.rows[i].name_kind as usize;
+        let start = bits & MAX_NAMES;
+        let len = ((bits >> 14) & 1023) + 1;
+        &self.pages[(bits >> 24) & 63][start..start + len]
     }
     fn item(&self, i: usize) -> Arc<Item> {
         let row = &self.rows[i];
@@ -250,9 +365,13 @@ impl Index {
         if kind == Kind::Folder && self.places.contains_key(&parent.join(title)) {
             return;
         }
+        if title.is_empty() || title.len() > 1024 {
+            self.issue(parent, "Unsupported filename length");
+            return;
+        }
         if let Some(block) = self.blocks.last_mut().and_then(Arc::get_mut)
             && block.rows.len() < BLOCK_SIZE
-            && block.names.len() + title.len() <= MAX_NAMES
+            && block.raw_len + title.len() <= MAX_NAMES
         {
             block.push(parent, title, kind, size);
         } else {
@@ -282,7 +401,7 @@ impl Index {
                 }
                 for i in d.range() {
                     let row = &b.rows[i];
-                    kept.push(&d.path, b.name(i), row.kind(), b.size(row));
+                    kept.push(&d.path, b.name(i), row.kind(), b.size(i));
                 }
             }
             if kept.rows.is_empty() {
@@ -464,6 +583,11 @@ impl Index {
             if cancelled() {
                 return None;
             }
+            if let Some((op, limit)) = query.size
+                && ((op == '>' && block.max_size <= limit) || (op == '=' && block.max_size < limit))
+            {
+                continue;
+            }
             // Whole blocks are already ordered. Reference them directly for "*" and
             // drive/folder listings. Mixed-scope boundary blocks still use the regular filters.
             if all_names && block.dirs.iter().all(|d| query.in_scope(&d.path)) {
@@ -495,7 +619,7 @@ impl Index {
                         continue;
                     }
                     if let Some((op, bytes)) = query.size
-                        && (row.kind() == Kind::Folder || !compare(block.size(row), op, bytes))
+                        && (row.kind() == Kind::Folder || !compare(block.size(i), op, bytes))
                     {
                         continue;
                     }
@@ -508,8 +632,9 @@ impl Index {
                     {
                         continue;
                     }
+                    let ascii = row.mask != u32::MAX || name.is_ascii();
                     if let Some(suffix) = suffix
-                        && (suffix.is_empty() || name.is_ascii())
+                        && (suffix.is_empty() || ascii)
                     {
                         if name
                             .as_bytes()
@@ -522,7 +647,7 @@ impl Index {
                         }
                         continue;
                     }
-                    if name.is_ascii() {
+                    if ascii {
                         lower.clear();
                         lower.push_str(name);
                         lower.make_ascii_lowercase();
@@ -1245,11 +1370,16 @@ mod tests {
             ix.blocks.len(),
             shared as f64 / 1048576.
         );
+        let before: usize = ix.blocks.iter().map(|b| b.raw_len).sum();
+        let after: usize = ix.blocks.iter().map(|b| b.pages[0].len()).sum();
+        println!("Filename bytes before {before}, after {after}");
         let bytes = ix
             .blocks
             .iter()
             .map(|b| {
-                b.names.capacity()
+                b.pages[0].capacity()
+                    + b.pages.capacity() * size_of::<Arc<String>>()
+                    + b.sizes.capacity() * 2
                     + b.rows.capacity() * size_of::<Row>()
                     + b.extras.as_ref().map_or(0, |e| {
                         size_of::<Extras>() + e.executables.capacity() * 2 + e.large.capacity() * 8
@@ -1362,11 +1492,8 @@ mod tests {
         }
         let b = &ix.blocks[0];
         assert_eq!(b.rows.len(), BLOCK_SIZE);
-        assert_eq!(b.rows.last().unwrap().size, u16::MAX);
-        assert_eq!(
-            b.size(b.rows.last().unwrap()),
-            u64::MAX - (BLOCK_SIZE - 1) as u64
-        );
+        assert_eq!(*b.sizes.last().unwrap(), u16::MAX);
+        assert_eq!(b.size(b.rows.len() - 1), u64::MAX - (BLOCK_SIZE - 1) as u64);
         let title = "\u{96ea}".repeat(250) + ".txt";
         for _ in 0..50 {
             ix.add_entry(dir, &title, Kind::File);
@@ -1398,7 +1525,7 @@ mod tests {
         for n in sizes {
             block.push(&dir, "file", Kind::File, n);
         }
-        for (r, n) in block.rows.iter().zip(sizes) {
+        for (r, n) in sizes.into_iter().enumerate() {
             assert_eq!(block.size(r), n);
         }
     }

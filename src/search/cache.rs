@@ -103,7 +103,7 @@ pub fn save(file: &Path, roots: &[PathBuf], c: &Catalog, cancel: &AtomicBool) ->
                 let row = &b.rows[i];
                 put(&mut w, b.name(i))?;
                 w.write_all(&[row.kind() as u8])?;
-                w.write_all(&b.size(row).to_le_bytes())?;
+                w.write_all(&b.size(i).to_le_bytes())?;
             }
         }
     }
@@ -139,7 +139,7 @@ pub fn load(
     let mut visited: HashMap<Arc<Path>, u64> = HashMap::with_capacity(dirs);
     for _ in 0..dirs {
         string(&mut r, &mut buf)?;
-        let dir = PathBuf::from(text(&buf)?);
+        let dir = Path::new(text(&buf)?);
         check(
             !buf.contains(&0)
                 && roots.iter().any(|root| {
@@ -148,17 +148,18 @@ pub fn load(
                 })
                 && !c.exclusions.iter().any(|p| dir.starts_with(p)),
         )?;
-        visited.insert(dir.into(), u64::from_le_bytes(number(&mut r)?));
+        visited.insert(Arc::from(dir), u64::from_le_bytes(number(&mut r)?));
     }
+    let mut names = Builder::default();
     let mut ix = c.index.clone();
     let blocks = count(&mut r)?;
     check(blocks <= 500_000)?;
     for _ in 0..blocks {
         check(!cancel.load(Ordering::Relaxed))?;
         string(&mut r, &mut buf)?;
-        let dir = PathBuf::from(text(&buf)?);
+        let dir = Path::new(text(&buf)?);
         let (dir, _) = visited
-            .get_key_value(dir.as_path())
+            .get_key_value(dir)
             .ok_or(io::ErrorKind::InvalidData)?;
         let n = count(&mut r)?;
         check(n <= 32_768 && ix.count + n <= MAX_ROWS)?;
@@ -168,7 +169,7 @@ pub fn load(
             check(
                 !s.is_empty()
                     && s.len() <= 1024
-                    && !s.contains(['\0', '\\', '/', ':'])
+                    && !s.bytes().any(|b| matches!(b, 0 | b'\\' | b'/' | b':'))
                     && s != "."
                     && s != "..",
             )?;
@@ -183,11 +184,11 @@ pub fn load(
                 2 => Kind::File,
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             };
-            ix.add_shared(dir, s, kind, u64::from_le_bytes(number(&mut r)?));
+            names.add(&mut ix, dir, s, kind, u64::from_le_bytes(number(&mut r)?));
         }
     }
     check(u64::from_le_bytes(number(&mut r.0)?) == r.1 && r.0.read(&mut [0])? == 0)?;
-    ix.compact_tail();
+    names.flush(&mut ix);
     c.visited = visited;
     c.index = ix;
     Ok(())
@@ -249,6 +250,28 @@ fn warmed_snapshot() {
         c.index.count,
         start.elapsed()
     );
+    for text in [
+        "elden ring.exe",
+        "notepad",
+        "*.pdf",
+        "*.exe",
+        "*",
+        "e",
+        "size:>1gb",
+        "drive:d *.dll",
+    ] {
+        let q = Query::parse(text, None);
+        let mut times = Vec::new();
+        let mut count = 0;
+        for _ in 0..13 {
+            let now = std::time::Instant::now();
+            let result = std::hint::black_box(c.index.search(&q));
+            times.push(now.elapsed());
+            count = result.total;
+        }
+        times.sort();
+        println!("{text} {count} median {:?}", times[6]);
+    }
     let check = std::time::Instant::now();
     let dirty = c.outdated(&cancel);
     println!("{} changed folders in {:?}", dirty.len(), check.elapsed());
@@ -340,12 +363,9 @@ fn optional_costs() {
                     }
                     delta.visited.insert(d.path.clone(), c.visited[&d.path]);
                     for j in d.range() {
-                        delta.index.add_shared(
-                            &d.path,
-                            b.name(j),
-                            b.rows[j].kind(),
-                            b.size(&b.rows[j]),
-                        );
+                        delta
+                            .index
+                            .add_shared(&d.path, b.name(j), b.rows[j].kind(), b.size(j));
                     }
                 }
             }
