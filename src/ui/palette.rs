@@ -7,7 +7,7 @@ pub(super) struct Palette {
     filter: String,
     row: usize,
 }
-const COMMANDS: [(&str, &str); 13] = [
+const COMMANDS: [(&str, &str); 21] = [
     ("Settings", "Ctrl + ,"),
     ("Pins & aliases", ""),
     ("Index diagnostics", ""),
@@ -21,6 +21,14 @@ const COMMANDS: [(&str, &str); 13] = [
     ("Preview selection", "F3"),
     ("Copy selected path", "Ctrl + Shift + P"),
     ("Pin or unpin selection", ""),
+    ("Switch windows", "Ctrl + J"),
+    ("Saved shortcuts and global hotkeys", ""),
+    ("Save current search", ""),
+    ("Create workspace", ""),
+    ("Calculator history", ""),
+    ("System controls", ""),
+    ("Export settings", ""),
+    ("Import settings", ""),
 ];
 impl Launcher {
     pub(super) fn palette_panel(&mut self, ctx: &Context) {
@@ -63,7 +71,8 @@ impl Launcher {
                     .iter()
                     .enumerate()
                     .filter(|(i, (label, _))| {
-                        (*i < 10 || self.hits.len() > 0) && label.to_lowercase().contains(&text)
+                        (!(10..=12).contains(i) || self.hits.len() > 0)
+                            && label.to_lowercase().contains(&text)
                     })
                     .collect();
                 if rows.is_empty() {
@@ -138,6 +147,14 @@ impl Launcher {
             5 => self.location(),
             6..=8 => self.switch_theme(ctx, [Theme::Classic, Theme::Legacy, Theme::Dev][id - 6]),
             9 => self.help = Some(Default::default()),
+            13 => self.windows_panel(),
+            14 => self.panel = Some(hub::Panel::Library),
+            15 => self.new_entry(0),
+            16 => self.new_entry(1),
+            17 => self.panel = Some(hub::Panel::History),
+            18 => self.panel = Some(hub::Panel::Power),
+            19 => self.export(),
+            20 => self.import(),
             _ => {
                 if let Some(item) = self.hits.get(self.selected) {
                     match id {

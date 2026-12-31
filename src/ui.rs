@@ -2,6 +2,7 @@ mod console;
 mod dev;
 mod extras;
 mod help;
+mod hub;
 mod legacy;
 mod palette;
 mod theme;
@@ -79,6 +80,13 @@ pub struct Launcher {
     pub glass_frame: Option<GlassFrame>,
     requested: Option<Theme>,
     palette: Option<palette::Palette>,
+    panel: Option<hub::Panel>,
+    intent: Option<hub::Intent>,
+    queued: Option<usize>,
+    panel_error: Option<&'static str>,
+    answer_clicked: bool,
+    calc: Vec<(String, String)>,
+    file_job: Option<std::sync::mpsc::Receiver<bool>>,
     prefs: Option<extras::Preferences>,
     help: Option<help::Guide>,
     preview: Option<extras::Preview>,
@@ -111,6 +119,13 @@ impl Launcher {
             glass_frame: None,
             requested: None,
             palette: None,
+            panel: None,
+            intent: None,
+            queued: None,
+            panel_error: None,
+            answer_clicked: false,
+            calc: Vec::new(),
+            file_job: None,
             prefs: None,
             help: None,
             preview: None,
@@ -216,6 +231,7 @@ impl Launcher {
     fn search(&mut self) {
         self.copied_until = None;
         self.answer = crate::tools::Answer::parse(&self.input, self.theme == Theme::Dev);
+        self.prepare_intent();
         let q = if self.shell_command().is_some() || self.answer.is_some() {
             Query::parse("", None)
         } else {
@@ -874,6 +890,49 @@ fn draw_icon(p: &Painter, center: Pos2, kind: Kind) {
 impl Launcher {
     pub fn update(&mut self, ctx: &Context) {
         self.glass_frame = None;
+        if let Some(job) = &self.file_job {
+            match job.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.file_job = None;
+                    let ok = result.unwrap_or(false);
+                    if ok && !self.engine.settings.live {
+                        self.reload();
+                    }
+                    self.message = Some(if ok {
+                        "File operation completed"
+                    } else {
+                        "File operation cancelled or unavailable"
+                    });
+                }
+            }
+        }
+        if let Some(id) = crate::tray::take_action().or_else(|| self.queued.take())
+            && self.panel.is_none()
+            && self.prefs.is_none()
+            && self.help.is_none()
+            && !self.console.running()
+        {
+            self.preview = None;
+            self.palette = None;
+            self.run_entry(ctx, id);
+            return;
+        }
+        if self.panel.is_none()
+            && self.help.is_none()
+            && self.prefs.is_none()
+            && self.preview.is_none()
+            && self.palette.is_none()
+            && !self.console.running()
+            && ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::J))
+        {
+            self.windows_panel();
+        }
+        if self.panel.is_some() {
+            self.panel_ui(ctx);
+            return;
+        }
+
         if self.capture_hotkey(ctx) {
             return;
         }
@@ -1163,6 +1222,7 @@ impl Launcher {
             ctx.request_repaint();
         }
         if self.palette.is_some()
+            || self.panel.is_some()
             || self.help.is_some()
             || self.prefs.is_some()
             || self.preview.is_some()
@@ -1178,8 +1238,10 @@ impl Launcher {
             }
         } else if let Some(a) = &self.answer {
             self.pending_enter = None;
-            if intentional_enter && !reveal && a.valid {
-                self.copy_result(ctx, a.value.clone());
+            if (intentional_enter || std::mem::take(&mut self.answer_clicked)) && !reveal && a.valid
+            {
+                self.answer_clicked = false;
+                self.respond(ctx);
             }
         } else if intentional_enter && !Popup::is_any_open(ctx) {
             self.pending_enter = Some(reveal);
@@ -1191,7 +1253,10 @@ impl Launcher {
         if let Some(reveal) = self.pending_enter.take() {
             self.open(ctx, reveal);
         }
-        let count = self.hits.len().max(usize::from(self.message.is_some()));
+        let count = self
+            .hits
+            .len()
+            .max(usize::from(self.message.is_some() || self.answer.is_some()));
         let size = if self.shell_command().is_some() && !self.console.status.is_empty() {
             vec2(self.theme.size(false, 1).x, 458.)
         } else {

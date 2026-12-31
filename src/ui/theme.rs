@@ -154,7 +154,7 @@ impl Theme {
         crate::data::path("quickshell-theme.txt")
     }
 
-    fn parse(value: &str) -> Self {
+    pub(super) fn parse(value: &str) -> Self {
         Self::ALL
             .into_iter()
             .find(|v| v.name().eq_ignore_ascii_case(value.trim()))

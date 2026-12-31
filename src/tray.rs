@@ -23,6 +23,11 @@ const IDLE: usize = 118;
 
 static SUSPENDING: AtomicBool = AtomicBool::new(false);
 const ID: usize = 41;
+const BIND: usize = 200;
+static REQUEST: AtomicU32 = AtomicU32::new(0);
+pub fn take_action() -> Option<usize> {
+    REQUEST.swap(0, Relaxed).checked_sub(1).map(|n| n as usize)
+}
 const OPEN: usize = 1;
 const START: usize = 2;
 const QUIT: usize = 3;
@@ -75,6 +80,7 @@ fn activate_existing(background: bool) -> bool {
 pub struct Tray {
     hwnd: HWND,
     pub hotkey: bool,
+    pub conflicts: bool,
 }
 
 impl Tray {
@@ -83,6 +89,7 @@ impl Tray {
         Self {
             hwnd: null_mut(),
             hotkey: false,
+            conflicts: false,
         }
     }
     /// Serialize the lookup and registration if a double-click races sign-in.
@@ -107,6 +114,7 @@ impl Tray {
         let mut tray = Self {
             hwnd: null_mut(),
             hotkey: false,
+            conflicts: false,
         };
         unsafe {
             // A message-only window would miss Explorer's TaskbarCreated broadcast.
@@ -134,7 +142,9 @@ impl Tray {
             tray.hwnd = hwnd;
             SetPropW(hwnd, w!("QuickShell.Launcher.Window.v1"), hwnd);
             TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Relaxed);
-            tray.register(crate::settings::Settings::load().shortcut);
+            let cfg = crate::settings::Settings::load();
+            tray.register(cfg.shortcut);
+            tray.bind(&cfg.shortcuts);
             install_icon(hwnd);
         }
         tray
@@ -157,6 +167,38 @@ impl Tray {
         seconds != 0 && wait_hidden(self.hwnd, seconds)
     }
 
+    pub fn bind(&mut self, entries: &[crate::settings::Shortcut]) -> bool {
+        if self.hwnd.is_null() {
+            return false;
+        }
+        REQUEST.store(0, Relaxed);
+        self.conflicts = false;
+        unsafe {
+            for i in 0..32 {
+                UnregisterHotKey(self.hwnd, (BIND + i) as i32);
+            }
+            for (i, e) in entries.iter().enumerate() {
+                if let Some(k) = e.key {
+                    let k = match k {
+                        0 => 0x320,
+                        1 => 0x120,
+                        2 => 0x620,
+                        n => n,
+                    };
+                    if RegisterHotKey(
+                        self.hwnd,
+                        (BIND + i) as i32,
+                        (k >> 8) as u32 | MOD_NOREPEAT,
+                        (k & 255) as u32,
+                    ) == 0
+                    {
+                        self.conflicts = true;
+                    }
+                }
+            }
+        }
+        !self.conflicts
+    }
     pub fn register(&mut self, slot: usize) -> bool {
         if self.hwnd.is_null() {
             return false;
@@ -439,6 +481,15 @@ unsafe extern "system" fn callback(
         match msg {
             SHOW => {
                 restore();
+                return 0;
+            }
+            WM_HOTKEY if (BIND..BIND + 32).contains(&wp) => {
+                REQUEST.store((wp - BIND + 1) as u32, Relaxed);
+                restore();
+                let ui = UI.load(Relaxed);
+                if !ui.is_null() {
+                    PostMessageW(ui, WM_PAINT, 0, 0);
+                }
                 return 0;
             }
             WM_HOTKEY if wp == ID => {

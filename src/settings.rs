@@ -48,8 +48,59 @@ pub fn parse_color(v: &str) -> Option<[u8; 3]> {
     Some([r, g, b])
 }
 
+/// Saved searches and workspaces are data. Never interpret their contents as shell commands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Shortcut {
+    pub name: String,
+    pub mode: usize,
+    pub spec: String,
+    pub key: Option<usize>,
+}
+pub const TYPES: [&str; 4] = ["Search", "Workspace", "Action", "Alias"];
+pub const ACTIONS: [&str; 6] = [
+    "Windows",
+    "Settings",
+    "Diagnostics",
+    "Calculator history",
+    "Quick actions",
+    "Refresh index",
+];
+impl Shortcut {
+    pub fn valid(&self) -> bool {
+        valid_alias(&self.name)
+            && self.spec.len() <= 8192
+            && !self.spec.contains(['\0', '\t', '\r'])
+            && self.key.is_none_or(valid_hotkey)
+            && match self.mode {
+                0 => {
+                    !self.spec.trim().is_empty()
+                        && !self.spec.contains('\n')
+                        && crate::command::parse(self.spec.trim()).is_none()
+                }
+                1 => {
+                    (1..=16).contains(&self.spec.lines().count())
+                        && self.spec.lines().all(|s| {
+                            let s = s.trim();
+                            let p = Path::new(s);
+                            crate::windows::registered(p)
+                                || valid_alias(s)
+                                || (p.is_absolute() && !s.starts_with(r"\"))
+                                || (s.starts_with("https://")
+                                    && s.len() > 8
+                                    && !s.contains(char::is_whitespace))
+                        })
+                }
+                2 => ACTIONS.contains(&self.spec.as_str()),
+                3 => valid_alias(&self.spec),
+                _ => false,
+            }
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub portable: bool,
+    pub pointer: bool,
+    pub shortcuts: Vec<Shortcut>,
     pub live: bool,
     pub cache: bool,
     pub learn: bool,
@@ -79,6 +130,9 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             live: true,
+            portable: false,
+            pointer: true,
+            shortcuts: Vec::new(),
             cache: true,
             learn: true,
             recall: true,
@@ -132,7 +186,7 @@ impl Settings {
         }
         Self::default()
     }
-    fn valid(text: &str) -> bool {
+    pub(crate) fn valid(text: &str) -> bool {
         if let Some(rest) = text.strip_prefix("qs5=") {
             let Some((tag, body)) = rest.split_once('\n') else {
                 return false;
@@ -143,13 +197,36 @@ impl Settings {
             .any(|l| matches!(l, "live=true" | "live=false"))
             && text.lines().any(|l| l.starts_with("scale="))
     }
-    fn parse(text: &str) -> Self {
+    pub(crate) fn parse(text: &str) -> Self {
         let mut s = Self::default();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
             match k {
+                "portable" => s.portable = v == "true",
+                "pointer" => s.pointer = v == "true",
+                "entry" if s.shortcuts.len() < 32 => {
+                    let mut f = v.splitn(4, '\t');
+                    if let (Some(name), Some(mode), Some(key), Some(spec)) =
+                        (f.next(), f.next(), f.next(), f.next())
+                    {
+                        let item = Shortcut {
+                            name: name.into(),
+                            mode: mode.parse().unwrap_or(99),
+                            key: key.parse().ok(),
+                            spec: spec.replace('\t', "\n"),
+                        };
+                        if item.valid()
+                            && !s
+                                .shortcuts
+                                .iter()
+                                .any(|v| v.name.eq_ignore_ascii_case(name))
+                        {
+                            s.shortcuts.push(item);
+                        }
+                    }
+                }
                 "live" => s.live = v != "false",
                 "cache" => s.cache = v != "false",
                 "learn" => s.learn = v != "false",
@@ -238,7 +315,7 @@ impl Settings {
         }
         s
     }
-    fn encode(&self) -> String {
+    pub(crate) fn encode(&self) -> String {
         let mut text = format!(
             "live={}\ncache={}\nlearn={}\nrecall={}\nscale={}\naccent={}\nidle={}\nignore={}\n",
             self.live,
@@ -250,6 +327,19 @@ impl Settings {
             self.idle,
             self.ignored
         );
+        text.push_str(&format!(
+            "portable={}\npointer={}\n",
+            self.portable, self.pointer
+        ));
+        for e in &self.shortcuts {
+            text.push_str(&format!(
+                "entry={}\t{}\t{}\t{}\n",
+                e.name,
+                e.mode,
+                e.key.map(|v| v.to_string()).unwrap_or_default(),
+                e.spec.replace('\n', "\t")
+            ));
+        }
         text.push_str(&format!("hide_on_open={}\n", self.hide_on_open));
         text.push_str(&format!("commands={}\n", self.commands));
         text.push_str(&format!("shortcut={}\n", self.shortcut));
