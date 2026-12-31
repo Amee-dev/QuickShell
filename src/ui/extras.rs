@@ -16,6 +16,9 @@ pub(super) struct Preferences {
     recording: bool,
     focus_alias: bool,
     hex: String,
+    colors_open: bool,
+    color_slot: usize,
+    color_hex: String,
     theme: Theme,
     pub(super) tab: usize,
     error: Option<&'static str>,
@@ -183,6 +186,191 @@ fn accent_for(theme: Theme, s: &Settings) -> Color32 {
         n => COLORS[n],
     }
 }
+// Share the launcher's glass, adding contrast only where controls need it.
+fn settings_finish(theme: Theme, s: &Settings) -> Option<GlassFrame> {
+    theme
+        .glass(s)
+        .then(|| GlassFrame::new(theme, accent_for(theme, s), s))
+}
+
+fn color_panel(
+    ui: &mut Ui,
+    theme: Theme,
+    p: &mut crate::settings::Palette,
+    slot: &mut usize,
+    hex: &mut String,
+    accent: Color32,
+) {
+    use crate::settings::{Palette, parse_color};
+    let defaults = match theme {
+        Theme::Classic => [BG, accent, LIGHT, SELECT],
+        Theme::Legacy => [
+            Color32::from_rgb(23, 23, 32),
+            accent,
+            legacy::INK,
+            legacy::ACTIVE,
+        ],
+        Theme::Dev => [
+            Color32::from_rgb(10, 14, 16),
+            accent,
+            dev::TEXT,
+            Color32::from_rgb(22, 55, 45),
+        ],
+    };
+    ui.horizontal_wrapped(|ui| {
+        for (name, bg, icons, ink, sel) in [
+            (
+                "Ocean",
+                [7, 23, 38],
+                [89, 218, 255],
+                [204, 242, 255],
+                [19, 53, 82],
+            ),
+            (
+                "Pine",
+                [11, 26, 21],
+                [125, 243, 169],
+                [209, 255, 220],
+                [20, 56, 36],
+            ),
+            (
+                "Plum",
+                [31, 16, 37],
+                [244, 155, 235],
+                [255, 222, 252],
+                [73, 33, 80],
+            ),
+            (
+                "Ember",
+                [31, 20, 16],
+                [255, 176, 98],
+                [255, 236, 204],
+                [77, 36, 17],
+            ),
+        ] {
+            if ui
+                .button(RichText::new(name).color(Color32::from_rgb(icons[0], icons[1], icons[2])))
+                .clicked()
+            {
+                *p = Palette {
+                    background: Some(bg),
+                    icons: Some(icons),
+                    text: Some(ink),
+                    selection: Some(sel),
+                };
+            }
+        }
+        if ui
+            .button("Reset colors")
+            .on_hover_text("Restore this layout's colors")
+            .clicked()
+        {
+            *p = Palette::default();
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for (i, label) in ["Background", "UI icons", "Text", "Selection"]
+            .iter()
+            .enumerate()
+        {
+            ui.selectable_value(slot, i, *label);
+        }
+    });
+    let current = match *slot {
+        0 => &mut p.background,
+        1 => &mut p.icons,
+        2 => &mut p.text,
+        _ => &mut p.selection,
+    };
+    ui.horizontal(|ui| {
+        let [r, g, b, _] = defaults[*slot].to_array();
+        let mut rgb = current.unwrap_or([r, g, b]);
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            *current = Some(rgb);
+        }
+        let id = ui.id().with(("color-hex", *slot));
+        if !ui.memory(|m| m.has_focus(id)) {
+            use std::fmt::Write;
+            let [r, g, b] = rgb;
+            hex.clear();
+            let _ = write!(hex, "#{r:02X}{g:02X}{b:02X}");
+        }
+        if ui
+            .add(
+                TextEdit::singleline(hex)
+                    .id(id)
+                    .desired_width(82.)
+                    .char_limit(7),
+            )
+            .changed()
+            && let Some(rgb) = parse_color(hex)
+        {
+            *current = Some(rgb);
+        }
+        if ui
+            .add_enabled(current.is_some(), Button::new("Default"))
+            .clicked()
+        {
+            *current = None;
+        }
+        if *slot != 0 && ui.button("Use accent").clicked() {
+            let [r, g, b, _] = accent.to_array();
+            *current = Some([r, g, b]);
+        }
+    });
+    let icon = p.icon().unwrap_or(accent);
+    let ink = p.ink(defaults[2]);
+    let bg = p.bg(defaults[0]);
+    let selected = p.selected().unwrap_or(defaults[3]);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 58.), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, 8, bg);
+    let row = rect.shrink(7.);
+    painter.rect_filled(row, 6, selected);
+    let c = row.left_center();
+    let center = c + vec2(23., 0.);
+    match theme {
+        Theme::Legacy => {
+            legacy::q_logo(painter, center, icon, p.icon().unwrap_or(legacy::INK));
+            legacy::glyph(painter, center + vec2(36., 0.), 0, icon);
+        }
+        Theme::Classic => legacy::glyph(painter, center, 0, icon),
+        Theme::Dev => {
+            painter.text(center, Align2::CENTER_CENTER, ">_", dev::mono(16.), icon);
+        }
+    }
+    painter.text(
+        c + vec2(if theme == Theme::Legacy { 82. } else { 46. }, 0.),
+        Align2::LEFT_CENTER,
+        if theme == Theme::Dev {
+            "notepad"
+        } else {
+            "Notepad"
+        },
+        if theme == Theme::Dev {
+            dev::mono(15.)
+        } else {
+            legacy::heading(16.)
+        },
+        ink,
+    );
+    painter.text(
+        row.right_center() - vec2(12., 0.),
+        Align2::RIGHT_CENTER,
+        theme.name(),
+        FontId::proportional(13.),
+        ink,
+    );
+    note(
+        ui,
+        if *slot == 1 {
+            "UI icons change launcher symbols only. Apps and files keep their Windows icons."
+        } else {
+            "Colors are saved per layout. Bright backgrounds and dark text are adjusted for contrast."
+        },
+    );
+}
+
 fn section(ui: &mut Ui, title: &str, accent: Color32) {
     ui.label(
         RichText::new(title)
@@ -212,17 +400,14 @@ pub(super) fn sidebar(
     ctx: &Context,
     id: &'static str,
     title: &str,
+    fill: Color32,
     contents: impl FnOnce(&mut Ui),
 ) {
     SidePanel::left(id)
         .exact_width(172.)
         .resizable(false)
         .show_separator_line(false)
-        .frame(
-            Frame::new()
-                .inner_margin(14)
-                .fill(Color32::from_rgb(14, 17, 23)),
-        )
+        .frame(Frame::new().inner_margin(14).fill(fill))
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.;
             ui.add_space(6.);
@@ -331,10 +516,14 @@ impl Preferences {
                 s.idle = defaults.idle;
             }
             2 => {
+                s.palettes = defaults.palettes;
                 s.accent = 0;
                 s.scale = 100;
                 s.rgb = defaults.rgb;
                 s.compact = false;
+                s.glass_classic = false;
+                s.glass_legacy = false;
+                s.reset_glass_finish();
                 self.theme = Theme::default();
             }
             3 => s.shortcut = 0,
@@ -513,12 +702,64 @@ impl Preferences {
     }
     fn appearance_page(&mut self, ui: &mut Ui, accent: Color32) {
         let s = &mut self.draft;
-        section(ui, "Layout", accent);
+
         ui.horizontal(|ui| {
             for t in [Theme::Classic, Theme::Legacy, Theme::Dev] {
                 ui.selectable_value(&mut self.theme, t, t.name());
             }
         });
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.colors_open, false, "Layout & accent");
+            ui.selectable_value(&mut self.colors_open, true, "Colors");
+        });
+        if self.colors_open {
+            let theme = self.theme;
+            let p = &mut s.palettes[theme.slot()];
+            ui.push_id(theme.slot(), |ui| {
+                color_panel(
+                    ui,
+                    theme,
+                    p,
+                    &mut self.color_slot,
+                    &mut self.color_hex,
+                    accent,
+                )
+            });
+            return;
+        }
+        match self.theme {
+            Theme::Classic => {
+                ui.checkbox(&mut s.glass_classic, "Glass for Classic");
+            }
+            Theme::Legacy => {
+                ui.checkbox(&mut s.glass_legacy, "Glass for Legacy");
+            }
+            Theme::Dev => {}
+        }
+        if self.theme.glass(s) {
+            ui.horizontal(|ui| {
+                ui.label("Opacity");
+                ui.spacing_mut().slider_width = 150.;
+                ui.add(
+                    Slider::new(&mut s.glass_opacity, crate::settings::GLASS_OPACITY)
+                        .suffix("%")
+                        .clamping(SliderClamping::Always),
+                )
+                .on_hover_text("Lower for clearer glass, higher for a darker background.");
+                ui.checkbox(&mut s.glass_blur, "Blur")
+                    .on_hover_text("Use Windows acrylic instead of clear glass.");
+                if ui.small_button("Default").clicked() {
+                    s.reset_glass_finish();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([44., 18.], Label::new("Fog"));
+                ui.spacing_mut().slider_width = 150.;
+                ui.add(Slider::new(&mut s.glass_fog, 0..=100).suffix("%"))
+                    .on_hover_text("Softens background contrast with a cool tint. Windows sets the blur radius.");
+                ui.label(RichText::new("Clear to frosted").size(13.).color(DIM));
+            });
+        }
         section(ui, "Accent", accent);
         ui.horizontal_wrapped(|ui| {
             for (i, title) in ["Theme", "Mint", "Sky", "Lilac", "Amber", "Rose"]
@@ -732,6 +973,9 @@ impl Launcher {
             recording: false,
             focus_alias: false,
             hex: String::new(),
+            colors_open: false,
+            color_slot: 0,
+            color_hex: String::new(),
             theme: self.theme,
             tab: 0,
             error: None,
@@ -855,7 +1099,22 @@ impl Launcher {
         if navigate && !pref.recording && step(Key::ArrowLeft) {
             pref.tab = (pref.tab + pages.len() - 1) % pages.len();
         }
-        sidebar(ctx, "settings-nav", "Settings", |ui| {
+        let accent = accent_for(pref.theme, &pref.draft);
+        let colors = pref.theme.colors(&pref.draft);
+        let glass = settings_finish(pref.theme, &pref.draft);
+        self.glass_frame = glass;
+        let contrast = glass.map_or(0, |g| {
+            // On very clear backgrounds retain a dark backing for small labels.
+            let target: u8 = if g.blur { 140 } else { 185 };
+            let a = g.colors[0].a();
+            ((target.saturating_sub(a) as u16 * 255) / (255 - u16::from(a)).max(1)) as u8
+        });
+        let rail = if glass.is_some() {
+            Color32::from_black_alpha(contrast.max(70))
+        } else {
+            colors.rail(Color32::from_rgb(14, 17, 23))
+        };
+        sidebar(ctx, "settings-nav", "Settings", rail, |ui| {
             for (i, title) in pages.iter().enumerate() {
                 if nav_button(ui, title, pref.tab == i, accent) {
                     pref.tab = i;
@@ -881,7 +1140,11 @@ impl Launcher {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(BG)
+                    .fill(if glass.is_some() {
+                        Color32::from_black_alpha(contrast.max(48))
+                    } else {
+                        colors.raised(BG)
+                    })
                     .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
@@ -923,8 +1186,13 @@ impl Launcher {
                     });
                 });
             });
+        let body = if glass.is_some() {
+            Color32::from_black_alpha(contrast)
+        } else {
+            colors.bg(BG)
+        };
         CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(22))
+            .frame(Frame::new().fill(body).inner_margin(22))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 10.);
                 ui.spacing_mut().button_padding = vec2(9., 6.);
@@ -967,6 +1235,14 @@ impl Launcher {
                         }
                     });
             });
+        // Draft controls are drawn after the panels. Synchronize all surfaces
+        // together on the next frame, including undo and section reset.
+        if colors != pref.theme.colors(&pref.draft)
+            || settings_finish(pref.theme, &pref.draft) != glass
+            || accent_for(pref.theme, &pref.draft) != accent
+        {
+            ctx.request_repaint();
+        }
         if pref.error.is_some()
             && ctx.input(|i| {
                 i.events.iter().any(|e| {
@@ -1064,6 +1340,18 @@ impl Launcher {
 mod tests {
     use super::*;
     #[test]
+    fn settings_glass_tracks_only_selected_layout() {
+        let mut s = Settings {
+            glass_legacy: true,
+            ..Default::default()
+        };
+        assert!(settings_finish(Theme::Classic, &s).is_none());
+        assert!(settings_finish(Theme::Legacy, &s).is_some());
+        s.glass_classic = true;
+        assert!(settings_finish(Theme::Classic, &s).is_some());
+        assert!(settings_finish(Theme::Dev, &s).is_none());
+    }
+    #[test]
     fn hotkey_encoding_and_reset_are_scoped() {
         assert_eq!(
             recorded(Key::Space, Modifiers::CTRL | Modifiers::ALT),
@@ -1080,10 +1368,16 @@ mod tests {
         let p = app.prefs.as_mut().unwrap();
         p.tab = 2;
         p.draft.compact = true;
+        p.draft.glass_classic = true;
         p.draft.shortcut = 1;
         p.draft.commands = false;
         p.reset_page();
-        assert!(!p.draft.compact && !p.draft.commands && p.draft.shortcut == 1);
+        assert!(
+            !p.draft.glass_classic
+                && !p.draft.compact
+                && !p.draft.commands
+                && p.draft.shortcut == 1
+        );
         p.draft.rgb = [0; 3];
         p.draft.accent = 6;
         assert!(accent_for(Theme::Classic, &p.draft).r() >= 130);

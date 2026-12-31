@@ -14,7 +14,7 @@ use crate::{
     windows,
 };
 use egui::*;
-pub use theme::Theme;
+pub use theme::{GlassFrame, Theme};
 
 use std::path::PathBuf;
 
@@ -76,6 +76,7 @@ pub struct Launcher {
     message: Option<&'static str>,
     pub tray: crate::tray::Tray,
     pub theme: Theme,
+    pub glass_frame: Option<GlassFrame>,
     requested: Option<Theme>,
     palette: Option<palette::Palette>,
     prefs: Option<extras::Preferences>,
@@ -107,6 +108,7 @@ impl Launcher {
             scope,
             tray,
             theme,
+            glass_frame: None,
             requested: None,
             palette: None,
             prefs: None,
@@ -306,7 +308,7 @@ impl Launcher {
         p.rect_filled(
             Rect::from_center_size(c + vec2(13., 0.), vec2(26., 24.)),
             6,
-            self.accent(),
+            self.icon_ink(),
         );
         p.line(
             vec![c + vec2(6., -5.), c + vec2(11., 0.), c + vec2(6., 5.)],
@@ -321,7 +323,7 @@ impl Launcher {
             Align2::LEFT_CENTER,
             "QuickShell",
             FontId::proportional(17.),
-            LIGHT,
+            self.palette_colors().ink(LIGHT),
         );
         self.theme_picker(ui, c + vec2(183., 0.));
         let ix = &self.engine.index;
@@ -388,16 +390,20 @@ impl Launcher {
         ui.painter().rect(
             rect,
             9,
-            PANEL,
+            if self.glass_frame.is_some() {
+                Color32::from_black_alpha(72)
+            } else {
+                self.palette_colors().raised(PANEL)
+            },
             Stroke::new(1_f32, self.accent().gamma_multiply(0.75)),
             StrokeKind::Inside,
         );
         let c = rect.left_center() + vec2(23., -2.);
         ui.painter()
-            .circle_stroke(c, 7., Stroke::new(2_f32, self.accent()));
+            .circle_stroke(c, 7., Stroke::new(2_f32, self.icon_ink()));
         ui.painter().line_segment(
             [c + vec2(5., 5.), c + vec2(11., 11.)],
-            Stroke::new(2_f32, self.accent()),
+            Stroke::new(2_f32, self.icon_ink()),
         );
         let mut field = rect.shrink2(vec2(45., 8.));
         field.max.x += 30.;
@@ -429,6 +435,7 @@ impl Launcher {
                 },
             ),
         };
+        let color = self.palette_colors().ink(color);
         let input = ui.put(
             field,
             TextEdit::singleline(&mut self.input)
@@ -530,6 +537,9 @@ impl Launcher {
         }
     }
     fn highlight(&self, default: Color32) -> Color32 {
+        if let Some(selection) = self.palette_colors().selected() {
+            return selection;
+        }
         if self.engine.settings.accent == 0 {
             default
         } else {
@@ -593,16 +603,23 @@ impl Launcher {
             self.answer_row(ui);
             return;
         }
+        let colors = self.palette_colors();
         let (light, dim, accent, select, hover) = if self.theme == Theme::Legacy {
             (
-                legacy::INK,
+                colors.ink(legacy::INK),
                 legacy::SUB,
                 self.accent(),
                 self.highlight(legacy::ACTIVE),
                 legacy::FAINT,
             )
         } else {
-            (LIGHT, DIM, self.accent(), self.highlight(SELECT), PANEL)
+            (
+                colors.ink(LIGHT),
+                DIM,
+                self.accent(),
+                self.highlight(SELECT),
+                colors.raised(PANEL),
+            )
         };
         let recent = self.input.trim().is_empty();
         if recent && self.hits.len() == 0 && self.message.is_none() {
@@ -854,6 +871,7 @@ fn draw_icon(p: &Painter, center: Pos2, kind: Kind) {
 
 impl Launcher {
     pub fn update(&mut self, ctx: &Context) {
+        self.glass_frame = None;
         if self.capture_hotkey(ctx) {
             return;
         }
@@ -1114,10 +1132,26 @@ impl Launcher {
         if key(Key::F8) {
             self.switch_theme(ctx, self.theme.next());
         }
+        if self.theme.glass(&self.engine.settings) {
+            self.glass_frame = Some(GlassFrame::new(
+                self.theme,
+                self.accent(),
+                &self.engine.settings,
+            ));
+        }
         match self.theme {
             Theme::Classic => self.classic_panel(ctx),
             Theme::Legacy => self.legacy_panel(ctx),
             Theme::Dev => self.dev_panel(ctx),
+        }
+        if self.glass_frame.is_some() {
+            ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("glass rim")))
+                .rect_stroke(
+                    ctx.content_rect().shrink(0.5),
+                    8,
+                    Stroke::new(1_f32, Color32::from_white_alpha(52)),
+                    StrokeKind::Inside,
+                );
         }
         if let Some(theme) = self.requested.take() {
             self.switch_theme(ctx, theme);
@@ -1190,7 +1224,11 @@ impl Launcher {
         TopBottomPanel::bottom("keys")
             .frame(
                 egui::Frame::new()
-                    .fill(PANEL)
+                    .fill(if self.glass_frame.is_some() {
+                        Color32::from_black_alpha(47)
+                    } else {
+                        self.palette_colors().raised(PANEL)
+                    })
                     .inner_margin(Margin::symmetric(18, 0)),
             )
             .exact_height(39.)
@@ -1221,7 +1259,11 @@ impl Launcher {
         CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
+                    .fill(if self.glass_frame.is_some() {
+                        Color32::TRANSPARENT
+                    } else {
+                        self.palette_colors().bg(BG)
+                    })
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {

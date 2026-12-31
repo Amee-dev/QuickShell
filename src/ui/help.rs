@@ -140,7 +140,11 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Appearance",
-                "Pick a layout, custom colour, compact rows and scale. Very dark accents are lightened for readability. Ctrl+S saves. Esc discards unsaved edits.",
+                "Select Classic or Legacy and enable Glass to adjust shared opacity, blur and fog. Fog softens background contrast. Dev stays opaque. Ctrl+S saves.",
+            ),
+            (
+                "Colors",
+                "In Appearance, choose a layout and open Colors. Pick a preset or set background, UI icons, text and selection separately. Ctrl+S saves.",
             ),
         ],
     },
@@ -194,29 +198,35 @@ impl Launcher {
         if (ctx.content_rect().size() - size).length() > 1. {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         }
-        extras::sidebar(ctx, "guide-nav", "Help", |ui| {
-            for (i, t) in TOPICS.iter().enumerate() {
-                if extras::nav_button(ui, t.title, active.page == i, accent) {
-                    active.copied = None;
-                    active.page = i;
+        extras::sidebar(
+            ctx,
+            "guide-nav",
+            "Help",
+            Color32::from_rgb(14, 17, 23),
+            |ui| {
+                for (i, t) in TOPICS.iter().enumerate() {
+                    if extras::nav_button(ui, t.title, active.page == i, accent) {
+                        active.copied = None;
+                        active.page = i;
+                    }
                 }
-            }
-            ui.add_space(12.);
-            ui.label(RichText::new("Left / Right   Topics").size(12.).color(DIM));
-            ui.separator();
-            ui.label(
-                RichText::new("Click an example to copy it.")
-                    .size(12.)
-                    .color(DIM),
-            );
-            ui.add_space(8.);
-            ui.label(RichText::new("Show launcher").size(12.).color(DIM));
-            ui.label(if self.tray.hotkey {
-                extras::shortcut_name(self.engine.settings.shortcut)
-            } else {
-                "Shortcut unavailable".to_owned()
-            });
-        });
+                ui.add_space(12.);
+                ui.label(RichText::new("Left / Right   Topics").size(12.).color(DIM));
+                ui.separator();
+                ui.label(
+                    RichText::new("Click an example to copy it.")
+                        .size(12.)
+                        .color(DIM),
+                );
+                ui.add_space(8.);
+                ui.label(RichText::new("Show launcher").size(12.).color(DIM));
+                ui.label(if self.tray.hotkey {
+                    extras::shortcut_name(self.engine.settings.shortcut)
+                } else {
+                    "Shortcut unavailable".to_owned()
+                });
+            },
+        );
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(20))
             .show(ctx, |ui| {

@@ -13,7 +13,15 @@ pub(super) fn heading(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("heading".into()))
 }
 
-fn glyph(p: &Painter, c: Pos2, i: usize, ink: Color32) {
+pub(super) fn q_logo(p: &Painter, logo: Pos2, ring: Color32, tail: Color32) {
+    p.circle_stroke(logo, 10., Stroke::new(4_f32, ring));
+    p.line_segment(
+        [logo + vec2(3., 3.), logo + vec2(13., 13.)],
+        Stroke::new(4_f32, tail),
+    );
+}
+
+pub(super) fn glyph(p: &Painter, c: Pos2, i: usize, ink: Color32) {
     let pen = Stroke::new(1.5_f32, ink);
     let block = |x, y, w, h| Rect::from_center_size(c + vec2(x, y), vec2(w, h));
     match i {
@@ -55,7 +63,7 @@ impl Launcher {
             ),
         };
         p.circle_filled(center - vec2(0., 28.), 21., ACTIVE);
-        glyph(p, center - vec2(0., 28.), self.tab, self.accent());
+        glyph(p, center - vec2(0., 28.), self.tab, self.icon_ink());
         p.text(
             center + vec2(0., 17.),
             Align2::CENTER_CENTER,
@@ -97,6 +105,15 @@ impl Launcher {
                 clicked = Some(i);
             }
             let p = ui.painter();
+            if self.glass_frame.is_some() {
+                p.rect(
+                    rect,
+                    12,
+                    Color32::from_white_alpha(10),
+                    Stroke::new(1_f32, Color32::from_white_alpha(24)),
+                    StrokeKind::Inside,
+                );
+            }
             if i == self.selected || row.hovered() {
                 p.rect_filled(
                     rect,
@@ -138,7 +155,7 @@ impl Launcher {
                 Align2::CENTER_CENTER,
                 text,
                 font,
-                INK,
+                self.palette_colors().ink(INK),
             );
         }
         if let Some(i) = clicked {
@@ -153,11 +170,8 @@ impl Launcher {
         let p = ui.painter();
         let origin = ui.max_rect().left_top();
         let logo = origin + vec2(31., 33.);
-        p.circle_stroke(logo, 10., Stroke::new(4_f32, self.accent()));
-        p.line_segment(
-            [logo + vec2(3., 3.), logo + vec2(13., 13.)],
-            Stroke::new(4_f32, INK),
-        );
+        let custom = self.palette_colors().icon();
+        q_logo(p, logo, self.icon_ink(), custom.unwrap_or(INK));
         let drag = ui
             .interact(
                 Rect::from_min_size(origin, vec2(SIDEBAR, 64.)),
@@ -174,7 +188,7 @@ impl Launcher {
                 Align2::CENTER_CENTER,
                 ">_",
                 dev::mono(20.),
-                self.accent(),
+                self.icon_ink(),
             );
             return;
         }
@@ -197,7 +211,16 @@ impl Launcher {
                     },
                 );
             }
-            glyph(p, center, i, if selected { self.accent() } else { SUB });
+            glyph(
+                p,
+                center,
+                i,
+                if selected {
+                    self.icon_ink()
+                } else {
+                    custom.map_or(SUB, |ink| ink.lerp_to_gamma(SUB, 0.42))
+                },
+            );
             if response.clicked() {
                 self.change_tab(i);
             }
@@ -276,7 +299,12 @@ impl Launcher {
         if button.hovered() {
             p.rect_filled(location, 5, LINE);
         }
-        glyph(p, location.left_center() + vec2(15., 0.), 3, self.accent());
+        glyph(
+            p,
+            location.left_center() + vec2(15., 0.),
+            3,
+            self.icon_ink(),
+        );
         p.text(
             location.left_center() + vec2(32., 0.),
             Align2::LEFT_CENTER,
@@ -294,21 +322,34 @@ impl Launcher {
     }
 
     pub(super) fn legacy_panel(&mut self, ctx: &Context) {
+        let glass = self.glass_frame.is_some();
         SidePanel::left("legacy-rail")
             .exact_width(SIDEBAR)
             .resizable(false)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(RAIL))
+            .frame(egui::Frame::new().fill(if glass {
+                Color32::from_black_alpha(65)
+            } else {
+                self.palette_colors().rail(RAIL)
+            }))
             .show(ctx, |ui| self.rail(ui));
         TopBottomPanel::bottom("legacy-footer")
             .exact_height(39.)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(BASE))
+            .frame(egui::Frame::new().fill(if glass {
+                Color32::from_black_alpha(36)
+            } else {
+                self.palette_colors().bg(BASE)
+            }))
             .show(ctx, |ui| self.legacy_footer(ui));
         CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BASE)
+                    .fill(if glass {
+                        Color32::TRANSPARENT
+                    } else {
+                        self.palette_colors().bg(BASE)
+                    })
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
@@ -323,7 +364,7 @@ impl Launcher {
                     ui.painter(),
                     bar.left_center() + vec2(14., 0.),
                     0,
-                    self.accent(),
+                    self.icon_ink(),
                 );
                 let mut field = bar.shrink2(vec2(36., 9.));
                 field.max.x = bar.right() - 178.;

@@ -1,4 +1,64 @@
 use super::*;
+use crate::settings::{Palette, Settings};
+
+fn rgb([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+// Retain hue when adapting arbitrary RGB choices to dark launcher surfaces.
+fn readable([r, g, b]: [u8; 3], dark: bool) -> Color32 {
+    let l = (54 * u32::from(r) + 183 * u32::from(g) + 19 * u32::from(b)) >> 8;
+    let adapt = |c: u8| {
+        let c = u32::from(c);
+        (if dark && l > 46 {
+            c * 46 / l
+        } else if !dark && l < 158 {
+            255 - (255 - c) * 97 / (255 - l)
+        } else {
+            c
+        }) as u8
+    };
+    rgb([r, g, b].map(adapt))
+}
+impl Palette {
+    pub(super) fn bg(self, default: Color32) -> Color32 {
+        self.background.map_or(default, |c| readable(c, true))
+    }
+    pub(super) fn ink(self, default: Color32) -> Color32 {
+        self.text.map_or(default, |c| readable(c, false))
+    }
+    pub(super) fn icon(self) -> Option<Color32> {
+        self.icons.map(|c| readable(c, false))
+    }
+    pub(super) fn raised(self, default: Color32) -> Color32 {
+        if self.background.is_some() {
+            self.bg(default).lerp_to_gamma(Color32::WHITE, 0.055)
+        } else {
+            default
+        }
+    }
+    pub(super) fn rail(self, default: Color32) -> Color32 {
+        if self.background.is_some() {
+            self.bg(default).lerp_to_gamma(Color32::BLACK, 0.28)
+        } else {
+            default
+        }
+    }
+    pub(super) fn selected(self) -> Option<Color32> {
+        self.selection.map(|c| readable(c, true))
+    }
+}
+impl Launcher {
+    pub(super) fn palette_colors(&self) -> Palette {
+        self.theme.colors(&self.engine.settings)
+    }
+    pub(super) fn icon_ink(&self) -> Color32 {
+        self.palette_colors()
+            .icon()
+            .unwrap_or_else(|| self.accent())
+    }
+}
+
 use std::{fs, io};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -9,9 +69,63 @@ pub enum Theme {
     Dev,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct GlassFrame {
+    pub colors: [Color32; 2],
+    pub blur: bool,
+}
+impl GlassFrame {
+    pub(super) fn new(theme: Theme, a: Color32, s: &crate::settings::Settings) -> Self {
+        let base = if theme == Theme::Classic {
+            [9, 19, 23]
+        } else {
+            [18, 14, 30]
+        };
+        let custom = theme.colors(s);
+        let tint = |n: u8, alpha| {
+            if custom.background.is_some() {
+                let c = custom
+                    .bg(BG)
+                    .lerp_to_gamma(a, if n == 7 { 0.10 } else { 0.0 });
+                return Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha);
+            }
+            Color32::from_rgba_unmultiplied(
+                base[0] + a.r() / n,
+                base[1] + a.g() / n,
+                base[2] + a.b() / n,
+                alpha,
+            )
+        };
+        // Taper the gradient at both ends so neither edge goes completely clear or solid.
+        let mid = ((u16::from(s.glass_opacity) * 255 + 50) / 100) as u8;
+        let spread = 15.min(mid / 2).min((255 - mid) / 2);
+        // Mix a cool, neutral veil into the two premultiplied endpoints.
+        // This attenuates detail without a second pass or a desktop capture.
+        let mut colors = [tint(7, mid - spread), tint(32, mid + spread)];
+        if s.glass_fog != 0 {
+            let weight = f32::from(s.glass_fog) * 0.008;
+            colors = colors.map(|c| c.lerp_to_gamma(Color32::from_rgb(68, 77, 92), weight));
+        }
+        Self {
+            colors,
+            blur: s.glass_blur,
+        }
+    }
+}
+
 impl Theme {
     const ALL: [Self; 3] = [Self::Classic, Self::Legacy, Self::Dev];
 
+    pub(super) fn slot(self) -> usize {
+        match self {
+            Self::Classic => 0,
+            Self::Legacy => 1,
+            Self::Dev => 2,
+        }
+    }
+    pub(super) fn colors(self, s: &Settings) -> Palette {
+        s.palettes[self.slot()]
+    }
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Classic => "Classic",
@@ -25,6 +139,14 @@ impl Theme {
             Self::Classic => Self::Legacy,
             Self::Legacy => Self::Dev,
             Self::Dev => Self::Classic,
+        }
+    }
+
+    pub(super) fn glass(self, s: &crate::settings::Settings) -> bool {
+        match self {
+            Self::Classic => s.glass_classic,
+            Self::Legacy => s.glass_legacy,
+            Self::Dev => false,
         }
     }
 
@@ -165,6 +287,26 @@ impl Launcher {
                 self.help = Some(Default::default());
                 ui.close();
             }
+            if self.theme != Theme::Dev {
+                let mut glass = self.theme.glass(&self.engine.settings);
+                if ui
+                    .checkbox(&mut glass, "Glass")
+                    .on_hover_text("Frosted backdrop for this layout")
+                    .changed()
+                {
+                    let s = &mut self.engine.settings;
+                    if self.theme == Theme::Classic {
+                        s.glass_classic = glass;
+                    } else {
+                        s.glass_legacy = glass;
+                    }
+                    if s.save().is_err() {
+                        self.message = Some("Glass changed for this session only.");
+                    }
+                    ui.ctx().request_repaint();
+                    ui.close();
+                }
+            }
             for theme in Theme::ALL {
                 let color = match theme {
                     Theme::Classic => MINT,
@@ -281,6 +423,58 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glass_is_per_layout_and_dev_is_opaque() {
+        let mut s = crate::settings::Settings::default();
+        assert!(!Theme::Legacy.glass(&s));
+        s.glass_classic = true;
+        assert!(Theme::Classic.glass(&s) && !Theme::Legacy.glass(&s));
+        s.glass_legacy = true;
+        assert!(Theme::Legacy.glass(&s) && !Theme::Dev.glass(&s));
+    }
+    #[test]
+    fn opacity_retains_original_default_and_scales_to_both_ends() {
+        let mut s = crate::settings::Settings::default();
+        let alpha = |s: &crate::settings::Settings| {
+            GlassFrame::new(Theme::Classic, MINT, s)
+                .colors
+                .map(|c| c.a())
+        };
+        assert_eq!(alpha(&s), [158, 188]);
+        s.glass_opacity = 5;
+        assert_eq!(alpha(&s), [7, 19]);
+        s.glass_opacity = 98;
+        assert_eq!(alpha(&s), [248, 252]);
+    }
+    #[test]
+    fn fog_softens_detail_without_switching_blur() {
+        let mut s = crate::settings::Settings {
+            glass_blur: false,
+            glass_opacity: 12,
+            ..Default::default()
+        };
+        let alpha =
+            |s: &crate::settings::Settings| GlassFrame::new(Theme::Legacy, MINT, s).colors[0].a();
+        let clear = alpha(&s);
+        s.glass_fog = 50;
+        let half = alpha(&s);
+        s.glass_fog = 100;
+        let full = GlassFrame::new(Theme::Legacy, MINT, &s);
+        assert!(clear < half && half < full.colors[0].a() && !full.blur);
+    }
+    #[test]
+    fn color_guardrails_preserve_dark_surfaces_and_light_ink() {
+        let p = Palette {
+            background: Some([255; 3]),
+            icons: Some([0; 3]),
+            text: Some([170, 250, 202]),
+            ..Default::default()
+        };
+        assert_eq!(p.bg(BG), Color32::from_gray(46));
+        assert_eq!(p.icon(), Some(Color32::from_gray(158)));
+        assert_eq!(p.ink(LIGHT), Color32::from_rgb(170, 250, 202));
+        assert_eq!(Palette::default().raised(PANEL), PANEL);
+    }
     #[test]
     fn themes_cycle_and_round_trip() {
         let mut t = Theme::Classic;

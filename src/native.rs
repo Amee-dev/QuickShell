@@ -164,6 +164,12 @@ impl ApplicationHandler<Instant> for Session<'_> {
             }
         }
         let meshes = self.ctx.tessellate(out.shapes, out.pixels_per_point);
-        canvas.draw(win, out.pixels_per_point, meshes, out.textures_delta);
+        canvas.draw(
+            win,
+            out.pixels_per_point,
+            meshes,
+            out.textures_delta,
+            self.app.glass_frame,
+        );
     }
 }

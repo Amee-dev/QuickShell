@@ -124,7 +124,7 @@ impl Launcher {
                             Label::new(
                                 RichText::new(if line.is_empty() { " " } else { line })
                                     .font(font.clone())
-                                    .color(LIGHT),
+                                    .color(self.palette_colors().ink(LIGHT)),
                             )
                             .extend()
                             .selectable(true),
@@ -140,7 +140,7 @@ impl Launcher {
                         Label::new(
                             RichText::new(&self.console.text)
                                 .font(dev::mono(14.))
-                                .color(LIGHT),
+                                .color(self.palette_colors().ink(LIGHT)),
                         )
                         .extend()
                         .selectable(true),

@@ -19,7 +19,7 @@ impl Launcher {
         TopBottomPanel::top("dev-title")
             .exact_height(36.)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(BAR))
+            .frame(egui::Frame::new().fill(self.palette_colors().raised(BAR)))
             .show(ctx, |ui| {
                 let (rect, drag) = ui.allocate_exact_size(ui.available_size(), Sense::drag());
                 if drag.drag_started() {
@@ -32,14 +32,14 @@ impl Launcher {
                     Align2::LEFT_CENTER,
                     ">_",
                     mono(16.),
-                    self.accent(),
+                    self.icon_ink(),
                 );
                 p.text(
                     r.left_center() + vec2(37., 0.),
                     Align2::LEFT_CENTER,
                     "quickshell.exe",
                     mono(14.),
-                    TEXT,
+                    self.palette_colors().ink(TEXT),
                 );
                 self.theme_picker(ui, r.right_center() - vec2(119., 0.));
                 self.chrome(ui, r);
@@ -47,7 +47,7 @@ impl Launcher {
         TopBottomPanel::bottom("dev-status")
             .exact_height(28.)
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(BAR))
+            .frame(egui::Frame::new().fill(self.palette_colors().raised(BAR)))
             .show(ctx, |ui| {
                 let r = ui.max_rect();
                 let p = ui.painter();
@@ -100,7 +100,7 @@ impl Launcher {
         CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BLACK)
+                    .fill(self.palette_colors().bg(BLACK))
                     .inner_margin(Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
@@ -191,7 +191,7 @@ impl Launcher {
             Align2::LEFT_CENTER,
             "$",
             mono(19.),
-            self.accent(),
+            self.icon_ink(),
         );
         field.min.x += 22.;
         self.field(ui, field);
@@ -298,7 +298,7 @@ impl Launcher {
                             if selected {
                                 self.highlight(ACTIVE)
                             } else {
-                                BAR
+                                self.palette_colors().raised(BAR)
                             },
                         );
                     }
@@ -362,7 +362,7 @@ impl Launcher {
                         if selected && recent {
                             self.accent()
                         } else {
-                            TEXT
+                            self.palette_colors().ink(TEXT)
                         },
                     );
                     let path = if item.kind == Kind::Folder {

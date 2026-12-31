@@ -12,6 +12,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 pub struct Canvas {
     textures: HashMap<TextureId, Arc<ColorImage>>,
     pixels: Vec<u32>,
+    blur: Option<bool>,
+    transparent: bool,
 }
 impl Canvas {
     pub fn draw(
@@ -20,6 +22,7 @@ impl Canvas {
         scale: f32,
         meshes: Vec<ClippedPrimitive>,
         delta: TexturesDelta,
+        glass: Option<crate::ui::GlassFrame>,
     ) {
         for (id, patch) in delta.set {
             let egui::ImageData::Color(image) = patch.image;
@@ -41,7 +44,23 @@ impl Canvas {
             return;
         }
         self.pixels.resize(w * h, 0);
-        self.pixels.fill(0x101317);
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win.hwnd.get() as _;
+        let blur = glass.map(|f| f.blur);
+        if self.blur != blur {
+            self.transparent = backdrop(hwnd, self.blur, blur);
+            self.blur = blur;
+        }
+        if let Some(frame) = glass {
+            shade(&mut self.pixels, w, frame.colors, self.transparent);
+        } else {
+            self.pixels.fill(0xff101317);
+        }
         for clipped in meshes {
             let Primitive::Mesh(mesh) = clipped.primitive else {
                 continue;
@@ -68,13 +87,6 @@ impl Canvas {
         for id in delta.free {
             self.textures.remove(&id);
         }
-        let Ok(handle) = window.window_handle() else {
-            return;
-        };
-        let RawWindowHandle::Win32(win) = handle.as_raw() else {
-            return;
-        };
-        let hwnd = win.hwnd.get() as _;
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -110,6 +122,119 @@ impl Canvas {
         }
     }
 }
+// Keep the ordinary GDI window. Ask DWM for a transient acrylic backdrop
+// only on transitions. Older Windows versions reject the attribute.
+fn backdrop(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    previous: Option<bool>,
+    blur: Option<bool>,
+) -> bool {
+    use windows_sys::Win32::{Graphics::Dwm::*, UI::Controls::MARGINS};
+    let set = |attr: i32, value: i32| unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            attr as u32,
+            (&value as *const i32).cast(),
+            size_of::<i32>() as u32,
+        ) >= 0
+    };
+    // winit retains WS_CAPTION for its custom frame. On translucent
+    // surfaces DWM otherwise draws a second set of window buttons.
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let caption = |visible: bool| unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let updated = if visible {
+            style | WS_CAPTION
+        } else {
+            style & !WS_CAPTION
+        };
+        if updated != style {
+            SetWindowLongW(hwnd, GWL_STYLE, updated as i32);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    };
+    if previous == Some(false) {
+        let off = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            ..Default::default()
+        };
+        unsafe {
+            DwmEnableBlurBehindWindow(hwnd, &off);
+        }
+    }
+    if blur == Some(false) {
+        set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+        unsafe {
+            DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+        }
+        caption(false);
+        // Like winit's transparent window, use an empty blur region to
+        // composite the bitmap alpha directly over the desktop.
+        unsafe {
+            let region = CreateRectRgn(0, 0, -1, -1);
+            if !region.is_null() {
+                let clear = DWM_BLURBEHIND {
+                    dwFlags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                    fEnable: 1,
+                    hRgnBlur: region,
+                    fTransitionOnMaximized: 0,
+                };
+                let ok = DwmEnableBlurBehindWindow(hwnd, &clear) >= 0;
+                DeleteObject(region);
+                if ok {
+                    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+                    return true;
+                }
+            }
+        }
+    }
+    if blur == Some(true) {
+        set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
+        if set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_TRANSIENTWINDOW) {
+            caption(false);
+            let margins = MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            };
+            if unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) } >= 0 {
+                set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+                return true;
+            }
+        }
+    }
+    caption(true);
+    set(DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_NONE);
+    set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT);
+    unsafe {
+        DwmExtendFrameIntoClientArea(hwnd, &MARGINS::default());
+    }
+    false
+}
+
+// Interpolate once per scanline directly into the existing bitmap.
+fn shade(pixels: &mut [u32], width: usize, [top, bottom]: [Color32; 2], transparent: bool) {
+    let span = (pixels.len() / width).saturating_sub(1).max(1) as f32;
+    for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+        let c = packed(top.lerp_to_gamma(bottom, y as f32 / span));
+        if transparent {
+            row.fill(c);
+        } else {
+            let mut opaque = 0xff161820;
+            over(&mut opaque, c);
+            row.fill(opaque);
+        }
+    }
+}
 fn packed(c: Color32) -> u32 {
     u32::from_le_bytes([c.b(), c.g(), c.r(), c.a()])
 }
@@ -121,7 +246,10 @@ fn over(dst: &mut u32, src: u32) {
     }
     let rb = (((*dst & 0xff00ff) * k + 0x800080) >> 8) & 0xff00ff;
     let g = (((*dst & 0xff00) * k + 0x8000) >> 8) & 0xff00;
-    *dst = src.wrapping_add(rb | g);
+    // DWM consumes the premultiplied alpha too. Dropping destination
+    // coverage here makes glyph edges and translucent controls see-through.
+    let a = ((*dst >> 24) * k + 127) / 255;
+    *dst = src.wrapping_add(rb | g | (a << 24));
 }
 
 // Scan pixel centers with half-open edge intervals so adjacent triangles share no pixels.
@@ -214,4 +342,22 @@ fn adjacent_triangles_blend_once_and_obey_scissor() {
     for row in dst.chunks(4) {
         assert_eq!(row, &[0, 0x80808080, 0x80808080, 0x80808080]);
     }
+}
+
+#[test]
+fn glass_preserves_coverage_and_has_an_opaque_fallback() {
+    let colors = [
+        Color32::from_black_alpha(124),
+        Color32::from_black_alpha(179),
+    ];
+    let mut buf = [0; 6];
+    shade(&mut buf, 2, colors, true);
+    assert_eq!(buf[0] >> 24, 124);
+    assert_eq!(buf[5] >> 24, 179);
+    over(&mut buf[0], 0x80808080);
+    assert_eq!(buf[0], 0xbe808080);
+    shade(&mut buf, 2, colors, false);
+    assert!(buf.iter().all(|pixel| pixel >> 24 == 255));
+    over(&mut buf[0], 0x66666666);
+    assert_eq!(buf[0] >> 24, 255);
 }
