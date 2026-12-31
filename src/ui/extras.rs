@@ -12,20 +12,20 @@ const COLORS: [Color32; 6] = [
     Color32::from_rgb(255, 143, 174),
 ];
 pub(super) struct Preferences {
-    draft: Settings,
+    pub(super) draft: Settings,
     recording: bool,
     focus_alias: bool,
     hex: String,
     colors_open: bool,
     color_slot: usize,
     color_hex: String,
-    theme: Theme,
+    pub(super) theme: Theme,
     pub(super) tab: usize,
     error: Option<&'static str>,
     drives: Vec<char>,
-    cache_path: Option<String>,
 }
 pub(super) enum Action {
+    File(windows::desktop::Op),
     Pin,
     Alias,
     Browse,
@@ -144,7 +144,21 @@ pub(super) fn actions(
             ("Open PowerShell here", Action::Terminal(true)),
             ("Run as administrator", Action::Admin),
             ("Forget this app", Action::Forget),
+            ("Rename…", Action::File(windows::desktop::Op::Rename)),
+            ("Copy to folder…", Action::File(windows::desktop::Op::Copy)),
+            ("Move to folder…", Action::File(windows::desktop::Op::Move)),
+            (
+                "Move to Recycle Bin…",
+                Action::File(windows::desktop::Op::Recycle),
+            ),
         ] {
+            if matches!(action, Action::File(_))
+                && (!item.path.is_absolute()
+                    || item.path.file_name().is_none()
+                    || item.kind == Kind::App)
+            {
+                continue;
+            }
             if matches!(action, Action::Browse) && item.kind != Kind::Folder {
                 continue;
             }
@@ -443,7 +457,7 @@ pub(super) fn shortcut_name(slot: usize) -> String {
     label
 }
 
-fn recorded(key: Key, m: Modifiers) -> Option<usize> {
+pub(super) fn recorded(key: Key, m: Modifiers) -> Option<usize> {
     let mods = usize::from(m.alt) | usize::from(m.ctrl) << 1 | usize::from(m.shift) << 2;
     let name = key.name();
     let vk = match key {
@@ -520,6 +534,7 @@ impl Preferences {
             1 => {
                 s.live = defaults.live;
                 s.cache = defaults.cache;
+                s.portable = defaults.portable;
                 s.idle = defaults.idle;
             }
             2 => {
@@ -528,6 +543,7 @@ impl Preferences {
                 s.scale = 100;
                 s.rgb = defaults.rgb;
                 s.compact = false;
+                s.pointer = defaults.pointer;
                 s.glass_classic = false;
                 s.glass_legacy = false;
                 s.reset_glass_finish();
@@ -596,6 +612,14 @@ impl Preferences {
                 return Some("Pin up to 10 items.");
             }
             if !l.alias.is_empty() {
+                if self
+                    .draft
+                    .shortcuts
+                    .iter()
+                    .any(|e| e.name.eq_ignore_ascii_case(&l.alias))
+                {
+                    return Some("Name already used by a saved shortcut.");
+                }
                 if !crate::settings::valid_alias(&l.alias) {
                     return Some("Use a name like games or vs-code.");
                 }
@@ -672,16 +696,20 @@ impl Preferences {
         section(ui, "File index", accent);
         ui.checkbox(&mut s.live, "Track file changes while the index is loaded");
         ui.checkbox(&mut s.cache, "Save a local index for faster reopening");
+        ui.checkbox(
+            &mut s.portable,
+            "Portable mode · keep the cache beside QuickShell in Data",
+        );
         note(
             ui,
             if s.cache {
-                "QuickShell saves paths and sizes in Local AppData. File contents stay out of the index."
+                "The cache stores names, paths, sizes and dates. Switching locations leaves the previous cache in place."
             } else {
                 "Saving removes the local cache. The next launch will scan your drives."
             },
         );
         if s.cache
-            && let Some(path) = &self.cache_path
+            && let Some(path) = windows::index_file(s.portable).map(|p| p.display().to_string())
         {
             ui.add(
                 Label::new(RichText::new(path).monospace().size(11.).color(DIM))
@@ -810,6 +838,10 @@ impl Preferences {
             note(ui, "Dark accent lifted for readability.");
         }
         ui.checkbox(&mut s.compact, "Compact result rows");
+        ui.checkbox(
+            &mut s.pointer,
+            "Open on pointer monitor (off uses active window)",
+        );
         section(ui, "Interface scale", accent);
         ui.horizontal(|ui| {
             for n in [90, 100, 110, 125] {
@@ -898,6 +930,7 @@ impl Launcher {
     pub(super) fn perform(&mut self, ctx: &Context) {
         if let Some((action, item)) = self.action.take() {
             match action {
+                Action::File(op) => self.start_file(op, item.path.clone()),
                 Action::Pin => self.toggle_pin(item),
                 Action::Alias => {
                     self.preferences();
@@ -941,7 +974,7 @@ impl Launcher {
             }
         }
     }
-    pub(super) fn answer_row(&self, ui: &mut Ui) {
+    pub(super) fn answer_row(&mut self, ui: &mut Ui) {
         let Some(a) = &self.answer else {
             return;
         };
@@ -955,8 +988,15 @@ impl Launcher {
             ui.label(RichText::new(a.label).size(12.).monospace().color(color));
             if a.valid {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("Copy   Enter").clicked() {
-                        ui.ctx().copy_text(a.value.clone());
+                    if ui
+                        .button(if self.intent.is_some() {
+                            "Open   Enter"
+                        } else {
+                            "Copy   Enter"
+                        })
+                        .clicked()
+                    {
+                        self.answer_clicked = true;
                     }
                 });
             }
@@ -987,7 +1027,6 @@ impl Launcher {
             tab: 0,
             error: None,
             drives,
-            cache_path: windows::cache_path().map(|p| p.display().to_string()),
         });
         self.pending_enter = None;
     }
@@ -1219,7 +1258,13 @@ impl Launcher {
                             2 => pref.appearance_page(ui, accent),
                             3 => pref.shortcuts_page(ui, accent),
                             5=>pref.links_page(ui,accent),
-                            6=>diagnostics(ui,&self.engine.index,self.engine.scanning,accent),
+                            6=>{
+ if let Some(bytes)=windows::desktop::memory(){ui.label(format!("Working set   {:.1} MiB", bytes as f64/1048576.));}
+ if let Some(t)=self.engine.latency {ui.label(format!("Last search   {:.2} ms including UI delivery",t.as_secs_f64()*1000.));}
+ if let Some(size)=windows::index_file(self.engine.settings.portable).and_then(|p|p.metadata().ok()){ui.label(format!("Index on disk   {:.1} MiB",size.len() as f64/1048576.));}
+ if self.tray.conflicts {ui.colored_label(Color32::LIGHT_RED,"A global shortcut is unavailable.");}
+ diagnostics(ui,&self.engine.index,self.engine.scanning,accent)
+},
                             _ => {
                                 let s = &mut pref.draft;
                                 section(ui, "Local shells", accent);
@@ -1290,7 +1335,20 @@ impl Launcher {
                 self.prefs = Some(prefs);
                 return;
             }
+            let bindings = s.shortcuts != old.shortcuts;
+            if bindings && !self.tray.bind(&s.shortcuts) {
+                if change_key {
+                    self.tray.register(old.shortcut);
+                }
+                self.tray.bind(&old.shortcuts);
+                prefs.error = Some("Global shortcut conflict. Settings were not changed.");
+                self.prefs = Some(prefs);
+                return;
+            }
             if s.save().is_err() {
+                if bindings {
+                    self.tray.bind(&old.shortcuts);
+                }
                 if change_key {
                     self.tray.register(old.shortcut);
                 }
@@ -1300,6 +1358,7 @@ impl Launcher {
             }
             let rebuild = s.live != old.live
                 || s.cache != old.cache
+                || s.portable != old.portable
                 || s.exclusions != old.exclusions
                 || s.ignored != old.ignored;
             if !s.recall || !s.commands {
@@ -1322,7 +1381,7 @@ impl Launcher {
                 self.search();
             }
             if rebuild
-                && let Some(p) = windows::cache_path()
+                && let Some(p) = windows::index_file(self.engine.settings.portable)
                 && !self.engine.settings.cache
             {
                 for path in [p.with_extension("partial"), p] {

@@ -59,9 +59,18 @@ pub fn default_roots() -> Vec<PathBuf> {
     roots
 }
 
+#[cfg(test)]
 pub fn cache_path() -> Option<PathBuf> {
-    folder(&FOLDERID_LocalAppData).map(|p| p.join("QuickShell").join("files-v1.bin"))
+    index_file(crate::settings::Settings::load().portable)
 }
+pub fn index_file(portable: bool) -> Option<PathBuf> {
+    if portable {
+        crate::data::path("files-v2.bin").ok()
+    } else {
+        folder(&FOLDERID_LocalAppData).map(|p| p.join("QuickShell").join("files-v2.bin"))
+    }
+}
+pub mod desktop;
 
 pub fn windows_dir() -> Option<PathBuf> {
     folder(&FOLDERID_Windows)

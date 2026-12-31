@@ -1,3 +1,10 @@
+//! Background indexing and search coordination.
+//!
+//! The scanner publishes immutable snapshots through a single replaceable slot.
+//! The search worker borrows one snapshot per request and skips older requests
+//! already in the queue. Every new query or release invalidates the last reply.
+//! Keep the generation check under the reply lock so a late wildcard result
+//! cannot keep a released index alive while the launcher is in the tray.
 use crate::{
     search::cache,
     search::{Index, Query, Results},
@@ -70,6 +77,8 @@ pub struct Engine {
     generation: Arc<AtomicU64>,
     pub drives: String,
     tx: Sender<Request>,
+    pub latency: Option<std::time::Duration>,
+    submitted: Option<std::time::Instant>,
     reply: Arc<Reply>,
 }
 
@@ -103,6 +112,8 @@ impl Engine {
         Self {
             wake,
             tx,
+            latency: None,
+            submitted: None,
             reply,
             index: Arc::default(),
             scanning: false,
@@ -173,7 +184,7 @@ impl Engine {
                 Watch::new(&monitored, stop)
             });
             let cache_path = if settings.cache && default_scope {
-                windows::cache_path()
+                windows::index_file(settings.portable)
             } else {
                 None
             };
@@ -252,6 +263,7 @@ impl Engine {
         if query.text.is_empty() {
             return;
         }
+        self.submitted = Some(std::time::Instant::now());
         let _ = self.tx.send(Request {
             generation,
             index: self.index.clone(),
@@ -259,8 +271,10 @@ impl Engine {
         });
     }
 
-    pub fn results(&self) -> Option<Results> {
-        self.reply.0.lock().unwrap().take()
+    pub fn results(&mut self) -> Option<Results> {
+        let result = self.reply.0.lock().unwrap().take()?;
+        self.latency = self.submitted.take().map(|t| t.elapsed());
+        Some(result)
     }
 }
 
