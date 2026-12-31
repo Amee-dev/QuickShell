@@ -30,6 +30,24 @@ pub fn valid_hotkey(n: usize) -> bool {
                 || (112..=122).contains(&(n as u8))))
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Palette {
+    pub background: Option<[u8; 3]>,
+    pub icons: Option<[u8; 3]>,
+    pub text: Option<[u8; 3]>,
+    pub selection: Option<[u8; 3]>,
+}
+const PALETTE_KEYS: [&str; 3] = ["colors_classic", "colors_legacy", "colors_dev"];
+
+pub fn parse_color(v: &str) -> Option<[u8; 3]> {
+    let v = v.strip_prefix('#').unwrap_or(v);
+    if v.len() != 6 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(v, 16).ok()?.to_be_bytes();
+    Some([r, g, b])
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     pub live: bool,
@@ -43,11 +61,20 @@ pub struct Settings {
     pub idle: u32,
     pub shortcut: usize,
     pub compact: bool,
+    pub palettes: [Palette; 3],
+    pub glass_classic: bool,
+    pub glass_legacy: bool,
+    pub glass_opacity: u8,
+    pub glass_blur: bool,
+    pub glass_fog: u8,
     pub rgb: [u8; 3],
     pub links: Vec<Link>,
     pub ignored: String,
     pub exclusions: Vec<PathBuf>,
 }
+pub const GLASS_OPACITY: std::ops::RangeInclusive<u8> = 5..=98;
+const DEFAULT_OPACITY: u8 = 68;
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -62,6 +89,12 @@ impl Default for Settings {
             idle: 30,
             shortcut: 0,
             compact: false,
+            palettes: Default::default(),
+            glass_classic: false,
+            glass_legacy: false,
+            glass_opacity: DEFAULT_OPACITY,
+            glass_blur: true,
+            glass_fog: 0,
             rgb: [106, 231, 193],
             links: Vec::new(),
             ignored: String::new(),
@@ -70,6 +103,12 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn reset_glass_finish(&mut self) {
+        self.glass_opacity = DEFAULT_OPACITY;
+        self.glass_blur = true;
+        self.glass_fog = 0;
+    }
+
     fn path() -> io::Result<PathBuf> {
         crate::data::path("quickshell-settings.txt")
     }
@@ -126,6 +165,31 @@ impl Settings {
                         .filter(|&n| valid_hotkey(n))
                         .unwrap_or(2)
                 }
+                key if PALETTE_KEYS.contains(&key) => {
+                    if let Some(i) = PALETTE_KEYS.iter().position(|k| *k == key) {
+                        let mut cols = v.split(',').map(parse_color);
+                        let mut next = || cols.next().flatten();
+                        s.palettes[i] = Palette {
+                            background: next(),
+                            icons: next(),
+                            text: next(),
+                            selection: next(),
+                        };
+                    }
+                }
+                "glass_classic" => s.glass_classic = v == "true",
+                "glass_opacity" => {
+                    s.glass_opacity = v
+                        .parse::<i32>()
+                        .unwrap_or(i32::from(DEFAULT_OPACITY))
+                        .clamp(
+                            i32::from(*GLASS_OPACITY.start()),
+                            i32::from(*GLASS_OPACITY.end()),
+                        ) as u8
+                }
+                "glass_fog" => s.glass_fog = v.parse::<i32>().unwrap_or(0).clamp(0, 100) as u8,
+                "glass_blur" => s.glass_blur = v != "false",
+                "glass_legacy" => s.glass_legacy = v == "true",
                 "compact" => s.compact = v == "true",
                 "rgb" => {
                     if let Ok(n) = u32::from_str_radix(v, 16) {
@@ -188,6 +252,33 @@ impl Settings {
         text.push_str(&format!("hide_on_open={}\n", self.hide_on_open));
         text.push_str(&format!("commands={}\n", self.commands));
         text.push_str(&format!("shortcut={}\n", self.shortcut));
+        text.push_str(&format!(
+            "glass_classic={}\nglass_legacy={}\n",
+            self.glass_classic, self.glass_legacy
+        ));
+        text.push_str(&format!(
+            "glass_opacity={}\nglass_blur={}\nglass_fog={}\n",
+            self.glass_opacity, self.glass_blur, self.glass_fog
+        ));
+        for (key, p) in PALETTE_KEYS.iter().zip(self.palettes) {
+            if p == Palette::default() {
+                continue;
+            }
+            use std::fmt::Write;
+            let _ = write!(text, "{key}=");
+            for (i, value) in [p.background, p.icons, p.text, p.selection]
+                .into_iter()
+                .enumerate()
+            {
+                if i != 0 {
+                    text.push(',');
+                }
+                if let Some([r, g, b]) = value {
+                    let _ = write!(text, "{r:02X}{g:02X}{b:02X}");
+                }
+            }
+            text.push('\n');
+        }
         let [r, g, b] = self.rgb;
         text.push_str(&format!(
             "compact={}\nrgb={r:02X}{g:02X}{b:02X}\n",
@@ -237,6 +328,10 @@ fn recover_saved_preferences() {
         shortcut: 0x351,
         commands: false,
         compact: true,
+        glass_legacy: true,
+        glass_opacity: 22,
+        glass_blur: false,
+        glass_fog: 44,
         accent: 6,
         rgb: [42, 77, 91],
         ..Default::default()
@@ -270,10 +365,34 @@ fn preferences_are_bounded_and_accept_paths_with_spaces() {
 }
 
 #[test]
+fn glass_defaults_and_limits() {
+    let s = Settings::parse("glass_legacy=true");
+    assert!(s.glass_blur && s.glass_opacity == 68 && s.glass_fog == 0);
+    assert_eq!(Settings::parse("glass_fog=182").glass_fog, 100);
+    assert_eq!(Settings::parse("glass_fog=-42").glass_fog, 0);
+    for (raw, want) in [("-1", 5), ("500", 98), ("bad", 68), ("37", 37)] {
+        assert_eq!(
+            Settings::parse(&format!("glass_opacity={raw}")).glass_opacity,
+            want
+        );
+    }
+}
+#[test]
 fn new_preferences_preserve_defaults_and_round_trip() {
     let mut s = Settings::parse("scale=110");
     assert!(s.hide_on_open && s.commands);
     s.commands = false;
     s.hide_on_open = false;
     assert_eq!(Settings::parse(&s.encode()), s);
+}
+
+#[test]
+fn palette_roundtrip_keeps_empty_channels_and_layouts_separate() {
+    let s = Settings::parse("colors_dev=#091120,FF0088,invalid,234567\ncolors_classic=,,F0EEEE,");
+    assert_eq!(s.palettes[2].icons, Some([255, 0, 136]));
+    assert_eq!(s.palettes[2].text, None);
+    assert_eq!(s.palettes[0].text, Some([240, 238, 238]));
+    assert_eq!(s.palettes[1], Palette::default());
+    assert_eq!(Settings::parse(&s.encode()), s);
+    assert!(parse_color("+00fff").is_none());
 }
