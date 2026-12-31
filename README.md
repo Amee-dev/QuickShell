@@ -8,7 +8,7 @@ QuickShell is a keyboard launcher for Windows written in Rust. Type `notepad` to
 
 Save `QuickShell.exe` in a writable folder and run it. No installation is required. Press **F1** for the built-in guide. Use the left and right arrow keys to switch topics. Click an example to copy it, then press **Esc** to return to the previous screen.
 
-QuickShell searches local fixed drives by default. Apps and folder shortcuts are available first. File results appear as indexing progresses.
+QuickShell searches local fixed drives by default. Apps and folder shortcuts are available first. QuickShell also checks the Windows Apps folder for packaged apps that have no Start Menu shortcut file. Search by display name in **All** or **Apps** and press **Enter** to launch. Press **F5** after installing a new app. File results appear as indexing progresses.
 
 ### Upgrading
 
@@ -48,6 +48,8 @@ If a search finds no matches, QuickShell can suggest an installed app for a pair
 
 Press **F3** to see file details and preview up to 12 KiB of supported text or source files. PDFs and images show details only. Select **Copy path** in the preview to copy the full path. Right-click a result to copy its path or reveal it in Explorer. Executables also offer **Run as administrator**.
 
+For packaged Windows apps, **Copy path** copies the Windows shell address. **Ctrl + Enter** shows the app in the Windows Apps folder. Terminal and administrator actions are available only for supported filesystem results.
+
 ### Browse a folder
 
 Type a local path with a trailing backslash, such as `%USERPROFILE%\`, to list its immediate contents. You can also right-click a folder and select **Browse folder**. **Alt + Right** enters the selected folder, **Alt + Left** goes up one level and **Enter** opens the selection in Windows.
@@ -83,13 +85,33 @@ Press **Ctrl + ,** to open Settings. Select a section in the sidebar or use the 
 
 - **Search** lets you choose drives, exclude folders and use local launch counts to rank equally relevant apps. Turn off **Hide QuickShell after opening a result** to keep the launcher open.
 - **Index & memory** controls live file updates, local caching and when QuickShell releases the index after you hide the launcher. Choose immediately, 30 seconds, 2 minutes or 10 minutes.
-- **Appearance** lets you choose a layout, set a custom accent color, enable compact rows and adjust the interface scale from 90% to 125%.
+- **Appearance** lets you choose a layout, customize colors and glass effects, enable compact rows and adjust the interface scale from 90% to 125%.
 - **Shortcuts** lets you record a global shortcut. Combine Ctrl or Alt with a letter, digit, Space or F1 through F11. You can include Shift.
 - **Commands** lets you disable CMD and PowerShell or turn off command history. **Clear history now** takes effect immediately, even if you leave without saving.
 - **Pins & aliases** lets you edit saved names and choose which items appear on the home screen.
 - **Diagnostics** shows scan duration, entry counts by drive and up to 16 skipped paths from the current session. Press **F5** in the launcher for a fresh scan.
 
 Press **F1** to open Help from Settings. Press **Esc** to return to your edits.
+
+### Glass and colors
+
+Open **Settings → Appearance** and select a layout. Press **Ctrl + S** to save or **Esc** to discard edits.
+
+**Glass** is off by default. Select Classic or Legacy and open **Layout & accent** to enable it for that layout. You can also toggle **Glass** from the layout menu. Settings uses the selected finish. Dev stays opaque.
+
+The following controls appear only when glass is enabled for the selected layout. Classic and Legacy share these values.
+
+| Control | Default | Effect |
+| --- | --- | --- |
+| Opacity | 68% | Lower values reveal more of the desktop. The range is 5% to 98%. |
+| Blur | On | Uses Windows acrylic where available. Windows sets the blur radius. |
+| Fog | 0% | Adds a soft tint to reduce background contrast. The range is 0% to 100%. |
+
+If acrylic is unavailable or Windows transparency is disabled, you may see a tinted background without live blur.
+
+**Colors** saves a separate palette for each layout. Choose Ocean, Pine, Plum or Ember, or use the picker or a six-digit hex value such as `#62C7AD`. You can change **Background**, **UI icons**, **Text** and **Selection** independently. QuickShell adjusts very bright backgrounds and dark foreground colors for readability.
+
+**UI icons** affects the Q logo, search magnifier and launcher symbols, including the Dev prompt. App, file and tray icons stay unchanged. **Default** clears the selected color override. **Reset colors** restores the current layout’s palette. **Reset section** resets appearance settings across all layouts.
 
 ## Layouts and commands
 
