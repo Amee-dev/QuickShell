@@ -20,7 +20,7 @@ const TOPICS: &[Topic] = &[
         entries: &[
             (
                 "notepad",
-                "Use Up and Down to select, then Enter to open. Pins appear above recent apps. Swapped letters like notpead can suggest an installed app when there are no matches.",
+                "Use Up and Down to select, then Enter to open. Pins appear above recent apps. A missing, extra, swapped or mistyped letter can suggest an app when there are no matches.",
             ),
             (
                 "drive:d ext:pdf",
@@ -49,6 +49,62 @@ const TOPICS: &[Topic] = &[
             (
                 "Preview & actions",
                 "F3 shows details and up to 12 KiB of supported text. Right-click to copy a path, reveal an item or request elevation for an executable.",
+            ),
+        ],
+    },
+    Topic {
+        title: "Workspaces",
+        intro: "Press Ctrl+K and choose Saved shortcuts. Type a saved name in the launcher and press Enter to run it.",
+        entries: &[
+            (
+                "Create workspace",
+                "Add up to 16 file or folder paths, app aliases or HTTPS links, one per line. Use Edit alias on a result first to name an installed app. Review every target before saving.",
+            ),
+            (
+                "Save current search",
+                "Run a search, then open Ctrl+K and select Save current search. Give it a unique name. Saved searches never execute commands.",
+            ),
+            (
+                "Global shortcuts",
+                "In the shortcut editor choose Search, Workspace, Action or Alias. Record Ctrl or Alt with a letter, number, Space or F1–F11. Shift is optional.",
+            ),
+            (
+                "Ctrl+J",
+                "Find an open window by title. Use Up and Down to select it. Enter switches windows and Esc returns to search.",
+            ),
+            (
+                "System controls",
+                "Use Ctrl+K to open Windows Settings, lock, sleep, restart or shut down. Save your work first.",
+            ),
+            (
+                "File actions",
+                "Right-click a file or folder to rename, copy, move or recycle it. Review the target before confirming. Use F5 if the listing is stale.",
+            ),
+        ],
+    },
+    Topic {
+        title: "Filters & math",
+        intro: "Combine filters with a name or use them alone. Times are based on UTC calendar days.",
+        entries: &[
+            (
+                "type:images modified:7d",
+                "Images modified today or in the previous six days. Other categories include docs, code, archives, audio and video. Try modified:today, week or month (30 days).",
+            ),
+            (
+                "ext:pdf,docx -draft",
+                "Search multiple extensions and exclude names containing draft.",
+            ),
+            (
+                "=sqrt(144)+15%*200",
+                "Use sqrt, abs, round, log, ln, sin, cos and tan (radians). Use =hex 255 or =dec FF. Ctrl+K opens Calculator history for the last 20 copied answers until exit.",
+            ),
+            (
+                "1 GiB to MiB",
+                "Convert storage, time, length, mass or temperature. Try 32 F to C or 5 km to mi. Enter copies the number.",
+            ),
+            (
+                "gh rust",
+                "Search GitHub in your browser. Use g for Google or yt for YouTube. The query leaves QuickShell only when you choose Open or press Enter.",
             ),
         ],
     },
@@ -150,7 +206,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         title: "Settings & data",
-        intro: "QuickShell stores preferences in the portable Data folder. The search index stays on this computer.",
+        intro: "QuickShell stores preferences in the portable Data folder. Portable mode stores the index there too.",
         entries: &[
             (
                 "Search",
@@ -162,7 +218,11 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Index & memory",
-                "The Local AppData cache contains paths and sizes. Disable caching and save to remove it. The idle timer releases the in-memory index and stops watching drives while hidden.",
+                "The cache contains paths, sizes and dates. Choose Portable mode for Data or leave it off for Local AppData. Disabling caching removes the selected cache. The idle timer releases the in-memory index and stops watching drives while hidden.",
+            ),
+            (
+                "Profiles",
+                "Ctrl+K exports or imports settings, shortcuts and pins. Only import trusted profiles. Check the paths before saving.",
             ),
             (
                 "Ranking",
@@ -170,7 +230,7 @@ const TOPICS: &[Topic] = &[
             ),
             (
                 "Diagnostics",
-                "View drive counts, scan duration and skipped paths in Settings. F5 starts a new scan. Reset section changes only that section until you save.",
+                "Check memory, last search time, scan duration and skipped paths in Settings. F5 starts a new scan. Reset section changes only that section until you save.",
             ),
             (
                 "Tray",
@@ -252,7 +312,12 @@ impl Launcher {
                         for &(title, detail) in topic.entries {
                             let example = matches!(
                                 title,
-                                "notepad"
+                                "type:images modified:7d"
+                                    | "ext:pdf,docx -draft"
+                                    | "=sqrt(144)+15%*200"
+                                    | "1 GiB to MiB"
+                                    | "gh rust"
+                                    | "notepad"
                                     | "drive:d ext:pdf"
                                     | "*.rs"
                                     | "*.pdf -invoice"

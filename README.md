@@ -24,6 +24,40 @@ Right-click a result and choose **Pin to home** to keep it above recent apps. To
 
 Manage up to 64 saved items in **Settings → Pins & aliases**, including up to 10 pins. Aliases must start with an English letter and can contain up to 32 letters, digits, underscores or hyphens. The names `cmd`, `ps`, `powershell` and `uuid` are reserved.
 
+## Workspaces and saved searches
+
+To reopen a project in one step, press **Ctrl + K**, choose **Create workspace** and give it a name such as `studio`. Add one target per line. A workspace can open up to 16 apps, folders, files, aliases or HTTPS links. Check the first line before saving. QuickShell fills it with the selected result when available.
+
+For a reusable search, type `type:docs modified:7d`, open **Ctrl + K** and choose **Save current search**. Name it `weekly`. Type `weekly` and press **Enter** to run the query against the current index.
+
+Use **Saved shortcuts and global hotkeys** to manage up to 32 named searches, workspaces, actions and alias shortcuts. Record a key combination to use one while QuickShell is running in the tray. Saved searches cannot run shell commands.
+
+## Desktop actions
+
+- Press **Ctrl + J**, type part of a window title and press **Enter** to switch to it.
+- Right-click a file or folder to rename it, copy or move it to another folder, or send it to the Recycle Bin. Review the path and confirm the operation.
+- Open **Ctrl + K → System controls** for Windows Settings, lock, sleep, restart and shutdown. QuickShell asks for confirmation before locking the PC or changing its power state.
+
+## Calculator and web searches
+
+| Input | Result |
+| --- | --- |
+| `=sqrt(81)+sin(pi/2)` | 10. Trigonometric functions use radians. |
+| `=15%*200` | 30. Use `7%3` for the remainder. |
+| `=hex 255` or `=dec FF` | Convert integers between hexadecimal and decimal |
+| `32 F to C` or `1 GiB to MiB` | Convert temperature or storage units. Length, mass and time are also supported. |
+| `g rust docs`, `gh egui`, `yt rust tutorial` | Search Google, GitHub or YouTube in the default browser |
+
+Press **Enter** to copy a calculation. **Ctrl + K → Calculator history** shows up to 20 copied results from the current session. Web searches open only when you select **Open** or press **Enter**. Quote the full query to search local filenames that start with a web prefix.
+
+## Profiles and portable mode
+
+Use **Ctrl + K → Export settings** to save a `.qsp` profile. It includes your layout, preferences, pins, aliases, saved queries, workspaces and shortcuts. It excludes recent apps, command history and the index. Profiles can contain private paths and URLs. Only import trusted files. Review the targets and key combinations, then save in Settings to apply them.
+
+**Settings → Index & memory → Portable mode** puts the cache in `Data/files-v2.bin` beside the executable. Switching locations leaves the previous cache in place. Upgrading from v0.5.2 rebuilds the index once to include modification dates. The old `files-v1.bin` is no longer used.
+
+In **Appearance**, choose whether the launcher follows the pointer or the active window. **Diagnostics** reports the process working set, last search time and cache size.
+
 ## Search
 
 | Query | Result |
@@ -42,9 +76,11 @@ Manage up to 64 saved items in **Settings → Pins & aliases**, including up to 
 
 Use `in:` with a case-insensitive path fragment. For example, `in:reports/2026` matches files under `Reports\2026` and its subfolders. Both slash styles work. The filter stops at the first space, so use a distinctive part of a folder name such as `in:projects` for `Client Projects`.
 
+Use `ext:pdf,docx` for multiple extensions or a category such as `type:images`, `type:video`, `type:audio`, `type:docs`, `type:code` or `type:archives`. The last `ext:` or `type:` wins. Add `modified:today`, `modified:7d`, `modified:week` or `modified:month` to filter by UTC date. Week and month cover the last 7 and 30 days including today.
+
 Combine `in:`, `drive:`, `ext:` and `size:` in any order. Size comparisons accept `<`, `>` and `=`. Units use powers of 1024.
 
-If a search finds no matches, QuickShell can suggest an installed app for a pair of reversed letters, such as `notpead` for Notepad.
+If a search finds no matches, QuickShell can suggest an installed app for one missing, extra, substituted or transposed character, such as `notpead` for Notepad.
 
 Press **F3** to see file details and preview up to 12 KiB of supported text or source files. PDFs and images show details only. Select **Copy path** in the preview to copy the full path. Right-click a result to copy its path or reveal it in Explorer. Executables also offer **Run as administrator**.
 
@@ -68,6 +104,7 @@ Right-click a file or folder and choose **Open CMD here** or **Open PowerShell h
 | Ctrl + Enter | Show the result in Explorer |
 | Ctrl + O | Search one folder or restore the default locations |
 | Ctrl + K | Open Quick actions |
+| Ctrl + J | Switch windows |
 | Alt + Right / Alt + Left | Enter a folder or go up one level |
 | Ctrl + , | Open Settings |
 | Ctrl + S | Save changes in Settings |
@@ -137,15 +174,15 @@ QuickShell can show cached results while it checks folders for changes. It reuse
 
 | Location | Contents |
 | --- | --- |
-| `Data/quickshell-settings.txt` | Preferences, pins and aliases |
+| `Data/quickshell-settings.txt` | Preferences, pins, aliases, workspaces and saved shortcuts |
 | `Data/quickshell-settings.bak` | Backup used to recover missing or damaged settings |
 | `Data/quickshell-theme.txt` | Selected layout |
 | `Data/quickshell-apps.txt` | Recent app paths and launch counts |
-| `%LOCALAPPDATA%\QuickShell\files-v1.bin` | File names, paths, sizes and directory timestamps |
+| `%LOCALAPPDATA%\QuickShell\files-v2.bin` | Default index with names, paths, sizes and dates |
 
 Right-click a recent app and select **Forget this app** to remove its history and launch count. Clearing recent apps resets launch counts and keeps your pins and aliases.
 
-QuickShell does not save search terms. The index contains no file contents or command history. To remove it, disable caching in **Settings → Index & memory** and select **Save**.
+QuickShell saves only the searches you explicitly name. The index contains no file contents or command history. To remove it, disable caching in **Settings → Index & memory** and select **Save**.
 
 ## Build on Windows
 
@@ -157,5 +194,7 @@ cargo test --release --locked
 ```
 
 The executable is in `target/release/quickshell.exe`.
+
+See the [developer guide](DEVELOPMENT.md) for the search architecture, cache format and Windows integration checks.
 
 The search design was inspired by [HyperSearch in RustyFiles](https://github.com/gelenmedya/rustyfiles).

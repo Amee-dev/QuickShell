@@ -1,6 +1,6 @@
 [package]
 name = "quickshell"
-version = "0.5.2"
+version = "0.6.0"
 description = "Lightweight Windows launcher, file search and developer tools"
 edition = "2024"
 publish = false
