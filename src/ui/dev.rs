@@ -365,7 +365,9 @@ impl Launcher {
                             self.palette_colors().ink(TEXT)
                         },
                     );
-                    let path = if item.kind == Kind::Folder {
+                    let path = if windows::registered(&item.path) {
+                        std::path::Path::new("Windows app")
+                    } else if item.kind == Kind::Folder {
                         item.path.as_path()
                     } else {
                         item.path.parent().unwrap_or(&item.path)

@@ -1,5 +1,7 @@
 //! Windows folders and launching indexed items. Dev commands are handled separately.
+mod apps;
 use crate::catalog::Catalog;
+pub(crate) use apps::{Pidl, registered};
 
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -98,6 +100,7 @@ pub fn programs(cancel: &AtomicBool) -> Catalog {
     }
     catalog.scan(menu_roots(), true, cancel);
     catalog.visited.clear();
+    apps::discover(&mut catalog, cancel);
     catalog
 }
 
@@ -181,6 +184,12 @@ fn local_shortcuts_point_to_the_current_windows_profile() {
 }
 
 pub fn launch(path: &Path, reveal: bool, admin: bool) -> Result<(), &'static str> {
+    if registered(path) {
+        if admin {
+            return Err("Elevation requires an executable.");
+        }
+        return apps::open(path, reveal);
+    }
     if admin
         && !path
             .extension()

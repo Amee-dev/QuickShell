@@ -25,7 +25,7 @@ impl History {
         let mut paths = Vec::new();
         for line in contents.lines().take(LIMIT) {
             let path = PathBuf::from(line);
-            if path.is_absolute() && !paths.contains(&path) {
+            if (path.is_absolute() || crate::windows::registered(&path)) && !paths.contains(&path) {
                 paths.push(path);
             }
         }
@@ -37,7 +37,8 @@ impl History {
         {
             if let Some((n, path)) = line.split_once('\t')
                 && let Ok(n) = n.parse::<u32>()
-                && PathBuf::from(path).is_absolute()
+                && (std::path::Path::new(path).is_absolute()
+                    || crate::windows::registered(std::path::Path::new(path)))
             {
                 ranks.push((path.into(), n));
             }
@@ -119,6 +120,17 @@ mod tests {
             kind,
             path: PathBuf::from(r"C:\Test Apps").join(title),
         }
+    }
+
+    #[test]
+    fn packaged_app_history_preserves_identity_and_ranking() {
+        let mut app = item("Example", Kind::App);
+        app.path = r"shell:AppsFolder\Example_1234567890123!App".into();
+        let mut h = History::default();
+        h.record(&app, false, true);
+        let saved = History::decode(&h.encode());
+        assert_eq!(saved.paths, h.paths);
+        assert_eq!(saved.ranks, h.ranks);
     }
 
     #[test]

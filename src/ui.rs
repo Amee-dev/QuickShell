@@ -777,7 +777,9 @@ impl Launcher {
                         FontId::proportional(16.),
                         light,
                     );
-                    let detail = if item.kind == Kind::App
+                    let detail = if windows::registered(&item.path) {
+                        "Windows app".to_owned()
+                    } else if item.kind == Kind::App
                         && item
                             .path
                             .extension()

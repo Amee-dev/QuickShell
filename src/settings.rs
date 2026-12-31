@@ -200,7 +200,8 @@ impl Settings {
                     let parts: Vec<_> = v.splitn(5, '\t').collect();
                     if let [kind, pin, alias, title, path] = parts.as_slice() {
                         let path = PathBuf::from(path);
-                        if !path.is_absolute()
+                        if !(path.is_absolute()
+                            || (*kind == "0" && crate::windows::registered(&path)))
                             || title.is_empty()
                             || (!alias.is_empty() && !valid_alias(alias))
                         {
@@ -362,6 +363,17 @@ fn preferences_are_bounded_and_accept_paths_with_spaces() {
     assert_eq!((s.shortcut, s.scale, s.idle, s.accent), (2, 125, 600, 6));
     assert_eq!(s.ignored, "D");
     assert_eq!(s.exclusions, vec![PathBuf::from(r"D:\My Games")]);
+}
+
+#[test]
+fn packaged_app_pins_keep_aliases() {
+    let s = Settings::parse(
+        "link=0\t1\tex\tExample\tshell:AppsFolder\\Example_1234567890123!App\nlink=1\t1\tbad\tInvalid\tshell:AppsFolder\\Example_1234567890123!App",
+    );
+    assert_eq!(s.links.len(), 1);
+    assert!(s.links[0].pinned);
+    assert_eq!(s.links[0].alias, "ex");
+    assert_eq!(Settings::parse(&s.encode()), s);
 }
 
 #[test]

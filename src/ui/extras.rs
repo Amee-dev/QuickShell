@@ -47,7 +47,9 @@ impl Preview {
         let path = &item.path;
         let mut info = String::new();
         let mut text = String::new();
-        if let Ok(m) = path.symlink_metadata() {
+        if windows::registered(path) {
+            info = "Packaged Windows app".into();
+        } else if let Ok(m) = path.symlink_metadata() {
             info = if m.is_dir() {
                 "Folder".into()
             } else {
@@ -144,6 +146,11 @@ pub(super) fn actions(
             ("Forget this app", Action::Forget),
         ] {
             if matches!(action, Action::Browse) && item.kind != Kind::Folder {
+                continue;
+            }
+            if windows::registered(&item.path)
+                && matches!(action, Action::Terminal(_) | Action::Admin)
+            {
                 continue;
             }
             if matches!(action, Action::Terminal(_)) && !settings.commands {

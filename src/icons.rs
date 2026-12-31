@@ -70,16 +70,21 @@ impl Icons {
 }
 
 fn extract(path: &Path) -> Option<ColorImage> {
+    let id = if crate::windows::registered(path) {
+        Some(crate::windows::Pidl::parse(path)?)
+    } else {
+        None
+    };
     let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut info = SHFILEINFOW::default();
     // SHGFI_ICON returns an owned HICON. Release it even if rasterization fails.
     unsafe {
         if SHGetFileInfoW(
-            path.as_ptr(),
+            id.as_ref().map_or(path.as_ptr(), |p| p.as_ptr().cast()),
             0,
             &mut info,
             size_of::<SHFILEINFOW>() as u32,
-            SHGFI_ICON | SHGFI_LARGEICON,
+            SHGFI_ICON | SHGFI_LARGEICON | if id.is_some() { SHGFI_PIDL } else { 0 },
         ) == 0
             || info.hIcon.is_null()
         {
@@ -88,6 +93,33 @@ fn extract(path: &Path) -> Option<ColorImage> {
         let image = rasterize(info.hIcon);
         DestroyIcon(info.hIcon);
         image
+    }
+}
+
+#[test]
+#[ignore = "Set QS_TEST_APP to the display name of an installed packaged app"]
+fn registered_app_search_and_icon() {
+    use crate::{
+        search::{Kind, Query},
+        windows,
+    };
+    let name = std::env::var("QS_TEST_APP").expect("Set QS_TEST_APP");
+    let catalog = windows::programs(&std::sync::atomic::AtomicBool::new(false));
+    for filter in [None, Some(Kind::App)] {
+        let hits = catalog
+            .index
+            .search(&Query::parse(&name.to_lowercase(), filter));
+        let first = hits.get(0).expect("missing packaged app");
+        assert_eq!(first.title, name);
+        assert!(windows::registered(&first.path));
+        assert_eq!(
+            catalog.index.recent_app(&first.path).as_deref(),
+            Some(first.as_ref())
+        );
+        assert!(unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32) } >= 0);
+        let icon = extract(&first.path);
+        unsafe { CoUninitialize() };
+        assert!(icon.is_some_and(|img| img.pixels.iter().any(|p| p.a() != 0)));
     }
 }
 
