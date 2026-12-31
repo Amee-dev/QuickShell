@@ -1,4 +1,8 @@
-//! The search contract has no GUI, Windows, or filesystem dependencies.
+//! In-memory filename search. The UI submits a [Query] against an immutable [Index].
+//!
+//! Ranked queries count every hit but retain only the best [RANKED_LIMIT] items.
+//! Wildcards keep all matches by referencing index blocks and optional row IDs.
+//! The separate [cache] module serializes listings, never active search results.
 pub mod cache;
 use std::{
     collections::{BinaryHeap, HashMap},
@@ -22,6 +26,7 @@ pub struct Item {
 
 // Pack consecutive directory listings into bounded, immutable snapshot blocks.
 // The on-disk format still stores one listing at a time (including older, larger ones).
+const RANKED_LIMIT: usize = 50;
 const BLOCK_SIZE: usize = 2048;
 const MAX_NAMES: usize = (1 << 14) - 1;
 const INDIRECT: usize = (1 << 16) - BLOCK_SIZE;
@@ -33,6 +38,8 @@ struct Block {
     raw_len: usize,
     max_size: u64,
     sizes: Vec<u16>,
+    // A uniform block needs only one day. Zero means unknown.
+    days: Vec<u16>,
     dirs: Vec<Directory>,
     rows: Vec<Row>,
     extras: Option<Box<Extras>>,
@@ -95,7 +102,19 @@ impl Builder {
         block.compact();
         index.blocks.push(Arc::new(block));
     }
+    #[cfg(test)]
     pub fn add(&mut self, index: &mut Index, dir: &Arc<Path>, title: &str, kind: Kind, size: u64) {
+        self.add_dated(index, dir, title, kind, size, 0)
+    }
+    pub fn add_dated(
+        &mut self,
+        index: &mut Index,
+        dir: &Arc<Path>,
+        title: &str,
+        kind: Kind,
+        size: u64,
+        day: u16,
+    ) {
         if kind == Kind::Folder
             && !index.places.is_empty()
             && index.places.contains_key(&dir.join(title))
@@ -115,6 +134,7 @@ impl Builder {
             start as u32
         });
         self.tail.append(dir, title, kind, size, address);
+        self.tail.push_day(day);
         self.rows += 1;
         index.count += 1;
     }
@@ -183,12 +203,24 @@ fn letters(text: &str) -> u32 {
 }
 
 impl Block {
+    fn modified(&self, i: usize) -> u16 {
+        self.days.get(i).or(self.days.first()).copied().unwrap_or(0)
+    }
+    fn push_day(&mut self, day: u16) {
+        if self.days.is_empty() {
+            self.days.push(day);
+        } else if self.days.len() != 1 || self.days[0] != day {
+            self.days.resize(self.rows.len() - 1, self.days[0]);
+            self.days.push(day);
+        }
+    }
     fn compact(&mut self) {
         if let Some(page) = self.pages.first_mut().and_then(Arc::get_mut) {
             page.shrink_to_fit();
         }
         self.pages.shrink_to_fit();
         self.sizes.shrink_to_fit();
+        self.days.shrink_to_fit();
         self.dirs.shrink_to_fit();
         self.rows.shrink_to_fit();
         if let Some(extra) = &mut self.extras {
@@ -402,6 +434,7 @@ impl Index {
                 for i in d.range() {
                     let row = &b.rows[i];
                     kept.push(&d.path, b.name(i), row.kind(), b.size(i));
+                    kept.push_day(b.modified(i));
                 }
             }
             if kept.rows.is_empty() {
@@ -447,6 +480,7 @@ impl Index {
             || q.ext.is_some()
             || q.drive.is_some()
             || q.size.is_some()
+            || q.since.is_some()
             || q.folder.is_some()
             || !q.negative.is_empty()
             || q.browse.is_some()
@@ -458,22 +492,7 @@ impl Index {
             return;
         }
         for app in self.apps.values() {
-            let b = app.title.as_bytes();
-            if b.len() != a.len() {
-                continue;
-            }
-            let Some(i) = b
-                .iter()
-                .zip(a)
-                .position(|(x, y)| !x.eq_ignore_ascii_case(y))
-            else {
-                continue;
-            };
-            if i + 1 < a.len()
-                && b[i].eq_ignore_ascii_case(&a[i + 1])
-                && b[i + 1].eq_ignore_ascii_case(&a[i])
-                && b[i + 2..].eq_ignore_ascii_case(&a[i + 2..])
-            {
+            if near(a, app.title.as_bytes()) {
                 hits.items.push(app.clone());
             }
         }
@@ -482,6 +501,8 @@ impl Index {
         hits.suggested = hits.total > 0;
     }
 
+    /// Search one snapshot. Cancellation returns `None`, never partial results.
+    /// An empty result is a completed search and may trigger an app suggestion.
     pub fn search_until(&self, query: &Query, cancelled: impl Fn() -> bool) -> Option<Results> {
         let mut result = Results::default();
         if query.text.is_empty() {
@@ -538,6 +559,7 @@ impl Index {
                 || !query.in_scope(item.path.parent().unwrap_or(&item.path))
                 || query.ext.is_some()
                 || query.size.is_some()
+                || query.since.is_some()
             {
                 continue;
             }
@@ -556,20 +578,35 @@ impl Index {
         }
         result.total = best.len();
         if !pattern {
-            while best.len() > 50 {
+            while best.len() > RANKED_LIMIT {
                 best.pop();
             }
         }
-        let required = if query.text.is_ascii() {
+        // Only mandatory letters can reject a directory. Non-ASCII rows have
+        // all bits set and are still checked by the Unicode matcher.
+        let mut required = if query.text.is_ascii() {
             letters(&query.text)
         } else {
             0
+        };
+        if let Some(ext) = &query.ext {
+            required |= ext.split(',').map(letters).fold(u32::MAX, |a, b| a & b);
+        }
+        // Only letters with no digit collision are proven present by the mask.
+        // All other candidates still require a byte comparison.
+        let single = match query.text.as_bytes() {
+            [c] if c.is_ascii_alphanumeric() && query.negative.is_empty() => {
+                let unique = LETTERS[*c as usize] & letters("0123456789") == 0;
+                Some((*c, unique))
+            }
+            _ => None,
         };
         let all_names = query.negative.is_empty()
             && suffix == Some("")
             && query.kind.is_none()
             && query.ext.is_none()
-            && query.size.is_none();
+            && query.size.is_none()
+            && query.since.is_none();
         let mut lower = String::new();
         for block in &self.blocks {
             if query.kind == Some(Kind::App)
@@ -623,12 +660,18 @@ impl Index {
                     {
                         continue;
                     }
+                    if query.since.is_some_and(|d| block.modified(i) < d) {
+                        continue;
+                    }
                     let name = block.name(i);
                     if let Some(ext) = &query.ext
                         && (row.kind() == Kind::Folder
-                            || !name
-                                .rsplit_once('.')
-                                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext)))
+                            || !name.rsplit_once('.').is_some_and(|(_, suffix)| {
+                                ext.split(',').any(|e| {
+                                    !e.is_empty()
+                                        && suffix.eq_ignore_ascii_case(e.trim_start_matches('.'))
+                                })
+                            }))
                     {
                         continue;
                     }
@@ -647,19 +690,43 @@ impl Index {
                         }
                         continue;
                     }
-                    if ascii {
-                        lower.clear();
-                        lower.push_str(name);
-                        lower.make_ascii_lowercase();
+                    let q = if let Some((c, unique)) = single
+                        && ascii
+                        && row.kind() != Kind::App
+                    {
+                        // Once only prefixes or better fit in the top 50, a
+                        // non-prefix still contributes to the total, but its
+                        // word boundary no longer affects the visible results.
+                        let prefixes_only = best.len() == RANKED_LIMIT
+                            && best.peek().is_some_and(|r| r.key.0 <= Quality::Prefix);
+                        if prefixes_only && !name.as_bytes()[0].eq_ignore_ascii_case(&c) {
+                            if unique && row.mask != u32::MAX
+                                || name.bytes().any(|b| b.eq_ignore_ascii_case(&c))
+                            {
+                                result.total += 1;
+                            }
+                            continue;
+                        }
+                        let Some(q) = single_quality(name.as_bytes(), c) else {
+                            continue;
+                        };
+                        q
                     } else {
-                        lower = name.to_lowercase();
-                    }
-                    let Some(q) = query.quality(&lower, row.kind() == Kind::App) else {
-                        continue;
+                        if ascii {
+                            lower.clear();
+                            lower.push_str(name);
+                            lower.make_ascii_lowercase();
+                        } else {
+                            lower = name.to_lowercase();
+                        }
+                        let Some(q) = query.quality(&lower, row.kind() == Kind::App) else {
+                            continue;
+                        };
+                        if query.negative.iter().any(|n| lower.contains(n)) {
+                            continue;
+                        }
+                        q
                     };
-                    if query.negative.iter().any(|n| lower.contains(n)) {
-                        continue;
-                    }
                     result.total += 1;
                     if pattern {
                         ids.push(i as u16);
@@ -682,7 +749,7 @@ impl Index {
                         ),
                         source: Source::Entry(block, i),
                     };
-                    if best.len() < 50 {
+                    if best.len() < RANKED_LIMIT {
                         best.push(candidate);
                     } else if let Some(mut worst) = best.peek_mut()
                         && candidate < *worst
@@ -828,6 +895,7 @@ pub struct Query {
     ext: Option<String>,
     folder: Option<String>,
     size: Option<(char, u64)>,
+    since: Option<u16>,
     pub browse: Option<PathBuf>,
     negative: Vec<String>,
     pub ranks: Arc<Vec<(PathBuf, u32)>>,
@@ -840,6 +908,7 @@ impl Query {
         let mut ext = None;
         let mut folder = None;
         let mut size = None;
+        let mut after = None;
         let mut words = Vec::new();
         let mut negative = Vec::new();
         for word in text.split_whitespace() {
@@ -856,6 +925,10 @@ impl Query {
                 && !e.is_empty()
             {
                 ext = Some(e.to_owned());
+            } else if let Some(days) = word.strip_prefix("modified:").and_then(since) {
+                after = Some(days);
+            } else if let Some(list) = word.strip_prefix("type:").and_then(category) {
+                ext = Some(list.to_owned());
             } else if let Some(s) = word.strip_prefix("size:").and_then(parse_size) {
                 size = Some(s);
             } else if let Some(term) = word.strip_prefix('-').filter(|t| !t.is_empty())
@@ -864,7 +937,8 @@ impl Query {
                     || ext.is_some()
                     || drive.is_some()
                     || folder.is_some()
-                    || size.is_some())
+                    || size.is_some()
+                    || after.is_some())
             {
                 negative.push(term.to_owned());
             } else {
@@ -875,6 +949,7 @@ impl Query {
             && drive.is_none()
             && ext.is_none()
             && size.is_none()
+            && after.is_none()
             && folder.is_none()
         {
             text
@@ -901,6 +976,7 @@ impl Query {
             folder,
             ext,
             size,
+            since: after,
             negative,
             browse: None,
             ranks: Arc::default(),
@@ -991,6 +1067,27 @@ impl Query {
     }
 }
 
+/// Match one lowercase ASCII letter or digit without allocating a lowercase name.
+fn single_quality(name: &[u8], c: u8) -> Option<Quality> {
+    if name.first()?.eq_ignore_ascii_case(&c) {
+        return Some(if name.len() == 1 {
+            Quality::Exact
+        } else {
+            Quality::Prefix
+        });
+    }
+    let mut found = None;
+    for pair in name.windows(2) {
+        if pair[1].eq_ignore_ascii_case(&c) {
+            if !pair[0].is_ascii_alphanumeric() {
+                return Some(Quality::Word);
+            }
+            found = Some(Quality::Contains);
+        }
+    }
+    found
+}
+
 fn parse_size(s: &str) -> Option<(char, u64)> {
     let (op, body) = match s.chars().next()? {
         op @ ('>' | '<' | '=') => (op, &s[1..]),
@@ -1018,6 +1115,57 @@ fn compare(size: u64, op: char, bytes: u64) -> bool {
     }
 }
 
+// One insertion, deletion, substitution or swap. No distance matrix or retained index.
+fn near(a: &[u8], b: &[u8]) -> bool {
+    if a.len().abs_diff(b.len()) > 1 || !b.is_ascii() {
+        return false;
+    }
+    let (a, b) = if a.len() > b.len() { (b, a) } else { (a, b) };
+    let i = a
+        .iter()
+        .zip(b)
+        .position(|(x, y)| !x.eq_ignore_ascii_case(y))
+        .unwrap_or(a.len());
+    if a.len() != b.len() {
+        return a[i..].eq_ignore_ascii_case(&b[i + 1..]);
+    }
+    i < a.len()
+        && (a[i + 1..].eq_ignore_ascii_case(&b[i + 1..])
+            || (i + 1 < a.len()
+                && a[i].eq_ignore_ascii_case(&b[i + 1])
+                && a[i + 1].eq_ignore_ascii_case(&b[i])
+                && a[i + 2..].eq_ignore_ascii_case(&b[i + 2..])))
+}
+fn today() -> u16 {
+    day(std::time::SystemTime::now())
+}
+pub(crate) fn day(time: std::time::SystemTime) -> u16 {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map_or(0, |d| (d.as_secs() / 86400 + 1).min(65535) as u16)
+}
+fn since(v: &str) -> Option<u16> {
+    let days = match v {
+        "today" => 1,
+        "week" => 7,
+        "month" => 30,
+        _ => v.strip_suffix('d')?.parse::<u16>().ok()?,
+    };
+    (days > 0).then(|| today().saturating_sub(days - 1).max(1))
+}
+fn category(v: &str) -> Option<&'static str> {
+    Some(match v {
+        "image" | "images" => "png,jpg,jpeg,gif,webp,bmp,svg,avif,heic,tif,tiff,ico",
+        "video" | "videos" => "mp4,webm,mov,avi,mkv,wmv,m4v",
+        "audio" | "music" => "mp3,m4a,flac,wav,aac,ogg,opus,wma",
+        "docs" | "documents" => "pdf,doc,docx,txt,md,rtf,xls,xlsx,csv,ppt,pptx,odt,ods",
+        "archives" | "archive" => "zip,rar,7z,gz,tar,xz,bz2",
+        "code" => {
+            "rs,py,js,jsx,ts,tsx,cpp,c,h,cs,java,go,rb,html,css,sql,toml,json,yaml,yml,ps1,sh"
+        }
+        _ => return None,
+    })
+}
 fn separator(c: char) -> bool {
     matches!(c, ' ' | '-' | '_')
 }
@@ -1379,7 +1527,7 @@ mod tests {
             .map(|b| {
                 b.pages[0].capacity()
                     + b.pages.capacity() * size_of::<Arc<String>>()
-                    + b.sizes.capacity() * 2
+                    + (b.sizes.capacity() + b.days.capacity()) * 2
                     + b.rows.capacity() * size_of::<Row>()
                     + b.extras.as_ref().map_or(0, |e| {
                         size_of::<Extras>() + e.executables.capacity() * 2 + e.large.capacity() * 8
@@ -1580,6 +1728,83 @@ mod tests {
             for i in 0..a.len() {
                 assert_eq!(a.get(i), b.get(i));
             }
+        }
+    }
+
+    #[test]
+    fn new_filters_and_one_edit_matching() {
+        for a in ["notpad", "noteepad", "notepxd", "notpead"] {
+            assert!(near(a.as_bytes(), b"Notepad"));
+        }
+        assert!(!near(b"ntpad", b"Notepad"));
+        let mut b = Builder::default();
+        let mut ix = Index::default();
+        let dir: Arc<Path> = Arc::from(Path::new(r"D:\test"));
+        for (name, d) in [("a.JPG", 0), ("b.png", 6), ("c.png", 7), ("d.pdf", 0)] {
+            b.add_dated(&mut ix, &dir, name, Kind::File, 80, today() - d);
+        }
+        b.flush(&mut ix);
+        for (q, n) in [
+            ("type:images modified:week", 2),
+            ("ext:jpg,pdf modified:today", 2),
+            ("modified:7d -png", 2),
+            ("type:docs", 1),
+        ] {
+            assert_eq!(ix.search(&Query::parse(q, None)).len(), n, "{q}");
+        }
+    }
+    #[test]
+    fn first_keystroke_matches_full_ranking_and_counts() {
+        let mut ix = Index::default();
+        let dir = Path::new(r"D:\Samples");
+        for c in ('a'..='z').chain('0'..='9') {
+            for name in [
+                format!("a{c}-{c}"),
+                format!("_{c}"),
+                format!("a{c}"),
+                c.to_string(),
+            ] {
+                ix.add_entry(dir, &name, Kind::File);
+            }
+            for i in 0..70 {
+                ix.add_entry(
+                    dir,
+                    &format!("{}{i}.dat", c.to_ascii_uppercase()),
+                    Kind::File,
+                );
+            }
+        }
+        for name in ["Été", "東京-e", "Kelvin", "empty", "0", "P", "Z"] {
+            ix.add_entry(dir, name, Kind::Folder);
+        }
+        ix.add_entry(dir, "E.exe", Kind::App);
+        for c in ('a'..='z').chain('0'..='9') {
+            for kind in [None, Some(Kind::Folder)] {
+                let fast = ix.search(&Query::parse(&c.to_string(), kind));
+                // A negative term forces full matching without excluding any fixture.
+                let reference = ix.search(&Query::parse(&format!("{c} -neverpresent"), kind));
+                assert_eq!(fast.total, reference.total, "{c}");
+                assert_eq!(fast.items, reference.items, "{c}");
+            }
+        }
+    }
+
+    #[test]
+    fn extension_prefilter_preserves_mixed_case_unicode_and_exact_suffixes() {
+        let ix = index(&[
+            ("report.PdF", Kind::File),
+            ("資料.pdf", Kind::File),
+            ("report.pdf.txt", Kind::File),
+            ("folder.pdf", Kind::Folder),
+            ("résumé.文", Kind::File),
+        ]);
+        for (text, count) in [
+            ("ext:pdf", 2),
+            ("report ext:PDF", 1),
+            ("ext:文", 1),
+            ("ext:csv", 0),
+        ] {
+            assert_eq!(ix.search(&Query::parse(text, None)).total, count, "{text}");
         }
     }
 

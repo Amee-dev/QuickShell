@@ -124,7 +124,14 @@ impl Catalog {
                         self.app(stem, entry.path());
                     }
                 } else {
-                    names.add(&mut self.index, &dir, title, kind, meta.len());
+                    names.add_dated(
+                        &mut self.index,
+                        &dir,
+                        title,
+                        kind,
+                        meta.len(),
+                        meta.modified().map(crate::search::day).unwrap_or(0),
+                    );
                     if self.index.count - count >= 4096
                         && last.elapsed() >= Duration::from_millis(300)
                     {

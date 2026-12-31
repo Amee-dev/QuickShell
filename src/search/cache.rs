@@ -11,7 +11,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-const MAGIC: &[u8; 8] = b"QSIX0001";
+const MAGIC: &[u8; 8] = b"QSIX0002";
 const MAX_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_ROWS: usize = 5_000_000;
 fn check(ok: bool) -> io::Result<()> {
@@ -104,6 +104,7 @@ pub fn save(file: &Path, roots: &[PathBuf], c: &Catalog, cancel: &AtomicBool) ->
                 put(&mut w, b.name(i))?;
                 w.write_all(&[row.kind() as u8])?;
                 w.write_all(&b.size(i).to_le_bytes())?;
+                w.write_all(&b.modified(i).to_le_bytes())?;
             }
         }
     }
@@ -184,7 +185,14 @@ pub fn load(
                 2 => Kind::File,
                 _ => return Err(io::ErrorKind::InvalidData.into()),
             };
-            names.add(&mut ix, dir, s, kind, u64::from_le_bytes(number(&mut r)?));
+            names.add_dated(
+                &mut ix,
+                dir,
+                s,
+                kind,
+                u64::from_le_bytes(number(&mut r)?),
+                u16::from_le_bytes(number(&mut r)?),
+            );
         }
     }
     check(u64::from_le_bytes(number(&mut r.0)?) == r.1 && r.0.read(&mut [0])? == 0)?;
@@ -206,7 +214,16 @@ fn cache_round_trip_and_corruption_rejection() {
     c.index.add_sized(&roots[0], "test.exe", Kind::App, 5000);
     let nested = roots[0].join("nested");
     c.visited.insert(nested.clone().into(), 2);
-    c.index.add_sized(&nested, "big.bin", Kind::File, 1 << 36);
+    let mut builder = Builder::default();
+    builder.add_dated(
+        &mut c.index,
+        &Arc::from(nested.as_path()),
+        "big.bin",
+        Kind::File,
+        1 << 36,
+        today(),
+    );
+    builder.flush(&mut c.index);
     save(&tmp, &roots, &c, &cancel).unwrap();
     let mut restored = Catalog::default();
     load(&tmp, &roots, &mut restored, &cancel).unwrap();
@@ -214,6 +231,13 @@ fn cache_round_trip_and_corruption_rejection() {
         restored
             .index
             .search(&Query::parse("test size:>4kb", None))
+            .total,
+        1
+    );
+    assert_eq!(
+        restored
+            .index
+            .search(&Query::parse("modified:7d ext:bin,zip", None))
             .total,
         1
     );
