@@ -75,14 +75,13 @@ impl ApplicationHandler<Instant> for Session<'_> {
                 return;
             }
         };
-        if let Some(monitor) = win.current_monitor() {
-            let pos = monitor.position();
-            let screen = monitor.size();
-            let client = win.outer_size();
-            win.set_outer_position(PhysicalPosition::new(
-                pos.x + screen.width.saturating_sub(client.width) as i32 / 2,
-                pos.y + screen.height.saturating_sub(client.height) as i32 / 3,
-            ));
+        let size = win.outer_size();
+        if let Some((x, y)) = crate::windows::desktop::placement(
+            self.app.follow_pointer(),
+            size.width as i32,
+            size.height as i32,
+        ) {
+            win.set_outer_position(PhysicalPosition::new(x, y));
         }
         let input = egui_winit::State::new(
             self.ctx.clone(),
